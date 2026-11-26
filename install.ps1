@@ -11,8 +11,8 @@ $links = @('Programs', 'DesktopDirectory') | ForEach-Object {
     $directory = [Environment]::GetFolderPath($_)
     if ($directory -and [IO.Directory]::Exists($directory)) { Join-Path $directory 'MyCleaner.lnk' }
 }
-$owned = @('mycleaner.exe','mycleaner-cli.exe','mycleaner.ico','WebView2Loader.dll','uninstall.ps1')
-$optional = @('libunwind.dll')
+$owned = @('mycleaner.exe','mycleaner-cli.exe','mycleaner.ico','uninstall.ps1')
+$optional = @('WebView2Loader.dll','libunwind.dll')
 $wsh = New-Object -ComObject WScript.Shell
 
 function Assert-OrdinaryPath([string]$path) {

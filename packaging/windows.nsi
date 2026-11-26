@@ -84,7 +84,9 @@ Section "MyCleaner" SecMain
     SetOutPath "$INSTDIR"
     File "${RELEASE}\mycleaner.exe"
     File "${RELEASE}\mycleaner-cli.exe"
+!ifdef INCLUDE_WEBVIEW2_LOADER
     File "${RELEASE}\WebView2Loader.dll"
+!endif
 !ifdef INCLUDE_LIBUNWIND
     File "${RELEASE}\libunwind.dll"
 !endif

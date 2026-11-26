@@ -15,18 +15,12 @@ try {
     }
 
     $release = Join-Path $PSScriptRoot 'target\release'
-    $loader = Get-ChildItem -Path "$release\build\webview2-com-sys-*\out\x64\WebView2Loader.dll" |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (!$loader) { throw 'Falta WebView2Loader.dll x64.' }
-    Copy-Item -LiteralPath $loader.FullName -Destination (Join-Path $release 'WebView2Loader.dll') -Force
-
     $rustcInfo = (& rustc -vV) -join "`n"
     $isGnuLlvm = $rustcInfo -match 'host:\s+.*gnullvm'
     $nsisExtra = @()
     $portableFiles = @(
         (Join-Path $release 'mycleaner.exe'),
         (Join-Path $release 'mycleaner-cli.exe'),
-        (Join-Path $release 'WebView2Loader.dll'),
         (Join-Path $PSScriptRoot 'assets\mycleaner.ico')
     )
     if (Test-Path (Join-Path $PSScriptRoot 'LICENSE')) {
@@ -34,6 +28,18 @@ try {
     }
     if (Test-Path (Join-Path $PSScriptRoot 'README.md')) {
         $portableFiles += (Join-Path $PSScriptRoot 'README.md')
+    }
+
+    # MSVC statically links WebView2LoaderStatic.lib; GNU/MinGW requires WebView2Loader.dll
+    $loader = Get-ChildItem -Path "$release\build\webview2-com-sys-*\out\x64\WebView2Loader.dll" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($loader) {
+        $loaderDest = Join-Path $release 'WebView2Loader.dll'
+        Copy-Item -LiteralPath $loader.FullName -Destination $loaderDest -Force
+        $nsisExtra += '/DINCLUDE_WEBVIEW2_LOADER=1'
+        $portableFiles += $loaderDest
+    } elseif ($isGnuLlvm) {
+        throw 'Falta WebView2Loader.dll x64 para el toolchain LLVM-MinGW.'
     }
 
     if ($isGnuLlvm) {
