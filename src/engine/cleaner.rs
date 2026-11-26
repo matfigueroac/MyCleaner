@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use sysinfo::System;
 use walkdir::WalkDir;
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FileDispositionInfo, GetFinalPathNameByHandleW, GetLongPathNameW, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES,
 };
 
@@ -1156,9 +1156,28 @@ fn visit_target_files(
 
 // Verify the resolved name and delete through the same exclusively opened handle.
 // A moved directory or a replaced junction cannot redirect the later deletion.
+fn expand_short_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 512];
+    let mut len =
+        unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        len =
+            unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    }
+    if len > 0 && len < buf.len() {
+        PathBuf::from(OsString::from_wide(&buf[..len]))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn resolved_matches_expected(resolved: &Path, expected_path: &Path) -> bool {
+    let expanded = expand_short_path(expected_path);
     let mut actual = resolved.components();
-    let mut expected = expected_path.components();
+    let mut expected = expanded.components();
     let (Some(Component::Prefix(a)), Some(Component::Prefix(e))) = (actual.next(), expected.next())
     else {
         return false;
