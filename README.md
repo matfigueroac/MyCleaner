@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/matfigueroac/MyCleaner/releases/latest">
-    <img src="https://img.shields.io/github/v/release/matfigueroac/MyCleaner?style=for-the-badge&color=2f5b43&label=Última%20versión" alt="Última versión" />
+    <img src="https://img.shields.io/github/v/release/matfigueroac/MyCleaner?style=for-the-badge&color=2f5b43&label=Version" alt="Última versión" />
   </a>
   <a href="https://github.com/matfigueroac/MyCleaner/releases/latest">
     <img src="https://img.shields.io/github/downloads/matfigueroac/MyCleaner/total?style=for-the-badge&color=486353&label=Descargas" alt="Descargas" />
