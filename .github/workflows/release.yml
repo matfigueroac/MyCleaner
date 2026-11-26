@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Cargo.toml version matches tag
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "No se encontró la versión en Cargo.toml"
+          }
+          $pkgVersion = $Matches[1]
+          "PKG_VERSION=$pkgVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tagVersion = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($tagVersion -ne $pkgVersion) {
+              throw "El tag ($env:GITHUB_REF_NAME) no coincide con la versión de Cargo.toml ($pkgVersion)."
+            }
+          }
+
+      - name: Run Clippy & Tests
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Build release binaries (MSVC)
+        run: cargo build --release --locked --bins
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if (!$nsis -and !(Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Package installer, portable ZIP, SHA256SUMS and latest.json
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\publish.ps1 -SkipBuild -Repo "${{ github.repository }}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyCleaner-${{ env.PKG_VERSION }}-windows-x64
+          path: |
+            dist/MyCleaner-*-Setup-x64.exe
+            dist/MyCleaner-*-Portable-x64.zip
+            dist/SHA256SUMS.txt
+            dist/latest.json
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $env:PKG_VERSION
+          $setup = "dist/MyCleaner-$ver-Setup-x64.exe"
+          $portable = "dist/MyCleaner-$ver-Portable-x64.zip"
+          $sums = "dist/SHA256SUMS.txt"
+          $manifest = "dist/latest.json"
+
+          $notes = @"
+          ## MyCleaner v$ver para Windows x64
+
+          ### Descargas
+          - **Instalador recomendado:** ``MyCleaner-$ver-Setup-x64.exe`` (instalación por usuario, sin permisos de administrador, conserva ajustes e historial)
+          - **Versión portable:** ``MyCleaner-$ver-Portable-x64.zip``
+          - **Verificación de integridad:** ``SHA256SUMS.txt`` y ``latest.json`` (usados por el actualizador automático integrado)
+
+          > **Nota sobre Windows SmartScreen:** Al ser un proyecto open source sin certificado de firma comercial, Windows puede mostrar un aviso de SmartScreen en la primera descarga. Puedes comprobar la integridad del archivo comparando su SHA-256 con ``SHA256SUMS.txt`` o compilarlo desde el código fuente.
+          "@
+
+          gh release create $tag `
+            $setup $portable $sums $manifest `
+            --title "MyCleaner v$ver" `
+            --notes $notes `
+            --generate-notes

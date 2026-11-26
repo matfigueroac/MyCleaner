@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>MyCleaner · Limpieza profunda</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a href="#page-title" class="skip">Saltar al contenido</a>
+  <div class="shell" id="app-shell">
+    <aside id="sidebar" class="sidebar">
+      <div class="brand" data-drag-region>
+        <span class="brand-mark" aria-hidden="true">
+          <svg class="brand-svg" viewBox="0 0 64 64" fill="none">
+            <defs>
+              <linearGradient id="brand-bg" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#406c54"/>
+                <stop offset="100%" stop-color="#274636"/>
+              </linearGradient>
+              <radialGradient id="brand-glow" cx="46" cy="18" r="32" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#e5c494" stop-opacity="0.24"/>
+                <stop offset="100%" stop-color="#e5c494" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="brand-star" x1="16" y1="16" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#fdfaf2"/>
+                <stop offset="100%" stop-color="#ebe5d6"/>
+              </linearGradient>
+              <linearGradient id="brand-sun" x1="40" y1="13" x2="50" y2="24" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#eec694"/>
+                <stop offset="100%" stop-color="#daa572"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#brand-bg)"/>
+            <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#brand-glow)"/>
+            <rect x="3" y="3" width="58" height="58" rx="16" stroke="#f5f0e4" stroke-opacity="0.16" stroke-width="1.2"/>
+            <path class="brand-orbit" d="M47.4 26.8A16.2 16.2 0 1 1 37.2 16.6" stroke="#f2eee2" stroke-opacity="0.32" stroke-width="1.7" stroke-linecap="round"/>
+            <path class="brand-star" d="M30.5 13.8C32.2 24.3 36.7 28.8 47.2 30.5C36.7 32.2 32.2 36.7 30.5 47.2C28.8 36.7 24.3 32.2 13.8 30.5C24.3 28.8 28.8 24.3 30.5 13.8Z" fill="url(#brand-star)"/>
+            <circle cx="30.5" cy="30.5" r="3.1" fill="#2a4a39"/>
+            <circle class="brand-sun" cx="45.6" cy="18.4" r="4.5" fill="url(#brand-sun)"/>
+          </svg>
+        </span>
+        <span class="brand-name">MyCleaner</span>
+        <button type="button" class="icon-button" id="sidebar-collapse" aria-label="Contraer menú" title="Contraer menú"></button>
+      </div>
+      <nav id="navigation" aria-label="Navegación principal"></nav>
+      <div class="sidebar-bottom">
+        <button type="button" id="theme-toggle" class="nav-item"></button>
+        <div class="profile-wrap" id="profile-wrap">
+          <button type="button" class="device" id="sys-mini" aria-expanded="false" aria-controls="profile-popover" aria-haspopup="dialog">
+            <span class="nav-label">Consultando equipo…</span>
+          </button>
+          <div class="profile-popover" id="profile-popover" role="region" aria-label="Detalles del equipo" hidden></div>
+        </div>
+      </div>
+    </aside>
+    <div class="main-column">
+      <div class="titlebar" id="titlebar" data-drag-region>
+        <div class="titlebar-left">
+          <span class="crumb" id="breadcrumb">Mantenimiento / Limpieza profunda</span>
+        </div>
+        <div class="titlebar-right">
+          <button type="button" class="update-pill" id="app-update-pill" hidden data-no-drag title="Hay una actualización de MyCleaner disponible">
+            <span class="update-pill-dot" aria-hidden="true"></span>
+            <span id="app-update-pill-text">Nueva versión</span>
+          </button>
+          <button type="button" class="cmd-trigger" id="cmd-trigger" aria-label="Abrir paleta de comandos (Ctrl+K)" title="Paleta de comandos (Ctrl+K)" data-no-drag>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.6 15.6 4.4 4.4"/></svg>
+            <span class="cmd-trigger-label">Comandos…</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <time id="today"></time>
+          <div class="win-controls" id="win-controls" data-no-drag>
+            <button type="button" class="win-btn" id="win-min" aria-label="Minimizar ventana" title="Minimizar">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 6h8"/></svg>
+            </button>
+            <button type="button" class="win-btn" id="win-max" aria-label="Maximizar ventana" title="Maximizar">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>
+            </button>
+            <button type="button" class="win-btn win-close" id="win-close" aria-label="Cerrar ventana" title="Cerrar">
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+      <main id="main">
+        <div class="workspace">
+          <header><h1 tabindex="-1" id="page-title">Limpieza profunda</h1><p id="page-subtitle"></p></header>
+          <div id="view-container"></div>
+        </div>
+      </main>
+    </div>
+  </div>
+  <dialog id="dialog" class="editorial-dialog" aria-labelledby="dialog-title" aria-describedby="dialog-body">
+    <form method="dialog" class="dlg-form">
+      <div class="dlg-head">
+        <span class="dlg-icon" id="dialog-icon" aria-hidden="true"></span>
+        <div class="dlg-head-text">
+          <div class="dlg-eyebrow" id="dialog-eyebrow">Confirmación</div>
+          <h2 id="dialog-title"></h2>
+        </div>
+        <button type="button" class="icon-button dlg-close" id="dialog-x" aria-label="Cerrar" title="Cerrar">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg>
+        </button>
+      </div>
+      <div id="dialog-body" class="dlg-body"></div>
+      <div class="dialog-actions dlg-foot">
+        <button class="button" id="dialog-cancel" value="cancel" autofocus>Cancelar</button>
+        <button class="button primary" id="dialog-ok" value="accept">Aceptar</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="cmd-palette" class="cmd-dialog" aria-label="Paleta de comandos">
+    <div class="cmd-box">
+      <div class="cmd-input-row">
+        <svg class="icon cmd-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.6 15.6 4.4 4.4"/></svg>
+        <input type="text" id="cmd-input" autocomplete="off" spellcheck="false" placeholder="Ir a una sección, escanear o cambiar tema…" aria-label="Buscar comando o sección" aria-autocomplete="list" aria-controls="cmd-list">
+        <kbd class="cmd-esc">Esc</kbd>
+      </div>
+      <div id="cmd-list" class="cmd-list" role="listbox" aria-label="Resultados de comandos"></div>
+      <div class="cmd-foot" aria-hidden="true">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navegar</span>
+        <span><kbd>Enter</kbd> ejecutar</span>
+        <span><kbd>Ctrl K</kbd> abrir o cerrar</span>
+      </div>
+    </div>
+  </dialog>
+  <div id="notices" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

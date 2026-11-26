@@ -1,0 +1,55 @@
+[package]
+name = "mycleaner"
+version = "0.3.0"
+edition = "2021"
+authors = ["Matías Figueroa <mat.figueroac@gmail.com>"]
+description = "Limpieza y mantenimiento local para Windows sin telemetría ni anuncios"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/matfigueroac/MyCleaner"
+homepage = "https://github.com/matfigueroac/MyCleaner"
+keywords = ["windows", "cleaner", "maintenance", "disk-analyzer", "webview2"]
+categories = ["os::windows-apis", "command-line-utilities"]
+
+[lib]
+name = "mycleaner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mycleaner"
+path = "src/main.rs"
+
+[[bin]]
+name = "mycleaner-cli"
+path = "src/cli_main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+walkdir = "2"
+blake3 = "1"
+sha2 = "0.10"
+semver = "1"
+winreg = "0.55"
+sysinfo = "0.33"
+trash = "5"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+glob-match = "0.2"
+tao = "0.32"
+wry = "0.50"
+windows = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security_Cryptography", "Win32_Globalization", "Win32_Networking_WinHttp"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

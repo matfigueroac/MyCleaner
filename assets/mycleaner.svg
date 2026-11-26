@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="mc-bg" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#406c54"/>
+      <stop offset="100%" stop-color="#274636"/>
+    </linearGradient>
+    <radialGradient id="mc-glow" cx="46" cy="18" r="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e5c494" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#e5c494" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mc-star" x1="16" y1="16" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdfaf2"/>
+      <stop offset="100%" stop-color="#ebe5d6"/>
+    </linearGradient>
+    <linearGradient id="mc-sun" x1="40" y1="13" x2="50" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#eec694"/>
+      <stop offset="100%" stop-color="#daa572"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#mc-bg)"/>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#mc-glow)"/>
+  <rect x="5" y="5" width="54" height="54" rx="15" stroke="#f5f0e4" stroke-opacity="0.16" stroke-width="1.2"/>
+  <path d="M47.2 26.8A16 16 0 1 1 37.2 16.8" stroke="#f2eee2" stroke-opacity="0.32" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M30.5 14.2C32.1 24.4 36.6 28.9 46.8 30.5C36.6 32.1 32.1 36.6 30.5 46.8C28.9 36.6 24.4 32.1 14.2 30.5C24.4 28.9 28.9 24.4 30.5 14.2Z" fill="url(#mc-star)"/>
+  <circle cx="30.5" cy="30.5" r="3.1" fill="#2b4c3b"/>
+  <circle cx="45.2" cy="18.6" r="4.4" fill="url(#mc-sun)"/>
+</svg>

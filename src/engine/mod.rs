@@ -1,0 +1,11 @@
+pub mod cleaner;
+pub mod deep_clean;
+pub mod disk_analyzer;
+pub mod health_check;
+pub mod performance;
+pub mod registry;
+pub mod scheduler;
+pub mod self_update;
+pub mod startup;
+pub mod uninstaller;
+pub mod updater;
