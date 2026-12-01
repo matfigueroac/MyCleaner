@@ -1,3 +1,4 @@
+use crate::state::AppState;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,6 +8,7 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -24,6 +26,7 @@ const GITHUB_API_LATEST_URL: &str =
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 150 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 6;
+static UPDATE_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUpdateInfo {
@@ -112,10 +115,22 @@ fn is_allowed_host(host: &str) -> bool {
         || h == "raw.githubusercontent.com"
 }
 
+fn has_path_traversal(path_and_query: &str) -> bool {
+    let path = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_query);
+    let lower = path.to_ascii_lowercase();
+    lower.contains("%2e%2e") || path.split(['/', '\\']).any(|seg| seg == ".." || seg == ".")
+}
+
 fn is_allowed_repo_url(url: &str) -> bool {
     let Ok(parsed) = parse_https_url(url) else {
         return false;
     };
+    if has_path_traversal(&parsed.path_and_query) {
+        return false;
+    }
     let host = parsed.host.to_ascii_lowercase();
     if host == "github.com" {
         return parsed
@@ -136,6 +151,9 @@ pub fn is_safe_release_page(url: &str) -> bool {
     let Ok(parsed) = parse_https_url(url) else {
         return false;
     };
+    if has_path_traversal(&parsed.path_and_query) {
+        return false;
+    }
     parsed.host.eq_ignore_ascii_case("github.com")
         && parsed
             .path_and_query
@@ -144,10 +162,11 @@ pub fn is_safe_release_page(url: &str) -> bool {
 }
 
 fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
-    let rest = url
-        .trim()
-        .strip_prefix("https://")
-        .ok_or_else(|| "Solo se permiten enlaces HTTPS seguros.".to_string())?;
+    let trimmed = url.trim();
+    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err("Solo se permiten enlaces HTTPS seguros.".to_string());
+    }
+    let rest = &trimmed[8..];
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -272,8 +291,8 @@ where
     if session.0.is_null() {
         return Err("No se pudo iniciar la conexión HTTPS de Windows.".into());
     }
-    unsafe {
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 45_000);
+    if unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 45_000) } == 0 {
+        return Err("No se pudieron configurar los tiempos de espera HTTPS.".into());
     }
 
     let mut current_url = initial_url.to_string();
@@ -305,13 +324,16 @@ where
 
         // Disable automatic redirects so every redirect hop is checked against the host allowlist.
         let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        unsafe {
+        if unsafe {
             WinHttpSetOption(
                 request.0,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 (&raw const policy).cast(),
                 std::mem::size_of::<u32>() as u32,
-            );
+            )
+        } == 0
+        {
+            return Err("No se pudo configurar la política segura de redirecciones HTTPS.".into());
         }
 
         let headers = wide_null(&format!(
@@ -481,7 +503,7 @@ fn check_via_manifest(current: &Version) -> Result<AppUpdateInfo, String> {
     let release_url = manifest.notes_url.unwrap_or_else(|| {
         format!(
             "{RELEASES_PAGE_URL}/tag/v{}",
-            manifest.version.trim_start_matches('v')
+            manifest.version.trim_start_matches(['v', 'V'])
         )
     });
     build_update_info(
@@ -573,10 +595,7 @@ pub fn check_for_update() -> Result<AppUpdateInfo, String> {
 }
 
 fn updates_dir() -> Result<PathBuf, String> {
-    let base = dirs::data_local_dir()
-        .or_else(dirs::config_dir)
-        .ok_or_else(|| "No se encontró la carpeta local de aplicaciones.".to_string())?;
-    let dir = base.join("MyCleaner").join("updates");
+    let dir = AppState::updates_dir();
     fs::create_dir_all(&dir)
         .map_err(|e| format!("No se pudo preparar la carpeta de actualizaciones: {e}"))?;
     Ok(dir)
@@ -594,6 +613,9 @@ fn cleanup_old_installers(dir: &Path) {
 }
 
 pub fn download_and_launch_update() -> Result<AppUpdateInstallResult, String> {
+    let _lock = UPDATE_INSTALL_LOCK
+        .try_lock()
+        .map_err(|_| "Ya hay una actualización en curso.".to_string())?;
     let info = check_for_update()?;
     if !info.update_available {
         return Err(info.message);
@@ -720,6 +742,13 @@ mod tests {
         assert!(!is_allowed_repo_url(
             "https://github.com/otheruser/MyCleaner/releases/download/v0.3.0/MyCleaner-0.3.0-Setup-x64.exe"
         ));
+        assert!(!is_allowed_repo_url(
+            "https://github.com/matfigueroac/MyCleaner/../../otheruser/repo/releases/download/v0.3.0/x.exe"
+        ));
+        assert!(!is_safe_release_page(
+            "https://github.com/matfigueroac/MyCleaner/releases/../../other/repo"
+        ));
+        assert!(parse_https_url("HTTPS://github.com/matfigueroac/MyCleaner").is_ok());
     }
 
     #[test]

@@ -81,6 +81,45 @@ impl AppState {
         Ok(state)
     }
 
+    pub fn try_load_or_recover() -> io::Result<(Self, bool)> {
+        Self::try_load_or_recover_at(Self::resolve_state_path())
+    }
+
+    fn try_load_or_recover_at(state_path: PathBuf) -> io::Result<(Self, bool)> {
+        let state = Self { state_path };
+        match state.try_snapshot() {
+            Ok(_) => Ok((state, false)),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let recovered = state.recover_corrupt_state()?;
+                Ok((state, recovered))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn recover_corrupt_state(&self) -> io::Result<bool> {
+        let lock = self.open_lock()?;
+        lock.lock()?;
+        match self.read_state() {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let backup = self
+                    .state_path
+                    .with_extension(format!("corrupt.{secs}.json"));
+                if fs::rename(&self.state_path, &backup).is_err() {
+                    let _ = fs::remove_file(&self.state_path);
+                }
+                self.save_snapshot(&PersistentState::default())?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn resolve_state_path() -> PathBuf {
         let base = dirs::data_local_dir()
             .or_else(dirs::config_dir)
@@ -93,6 +132,13 @@ impl AppState {
             .or_else(dirs::config_dir)
             .unwrap_or_else(std::env::temp_dir);
         base.join("MyCleaner").join("backups")
+    }
+
+    pub fn updates_dir() -> PathBuf {
+        let base = dirs::data_local_dir()
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("MyCleaner").join("updates")
     }
 
     pub fn snapshot(&self) -> PersistentState {
@@ -233,6 +279,33 @@ mod tests {
         assert!(state.try_snapshot().is_err());
         assert!(state.record_scan().is_err());
         assert_eq!(fs::read_to_string(&state.state_path).unwrap(), "broken");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn try_load_or_recover_backs_up_corrupt_state_and_restores_default() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mycleaner_recover_test_{}_{unique}",
+            std::process::id()
+        ));
+        let state_path = dir.join("state.json");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&state_path, "{corrupt json").unwrap();
+
+        let (state, recovered) = AppState::try_load_or_recover_at(state_path.clone()).unwrap();
+        assert!(recovered);
+        assert!(state.try_snapshot().is_ok());
+
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup);
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

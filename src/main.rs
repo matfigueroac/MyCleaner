@@ -289,7 +289,12 @@ fn run_native_window(state: AppState) -> Result<(), Box<dyn std::error::Error>> 
 }
 
 fn run(command: Option<GuiCommands>) -> Result<(), Box<dyn std::error::Error>> {
-    let state = AppState::try_load()?;
+    let (state, recovered) = AppState::try_load_or_recover()?;
+    if recovered {
+        eprintln!(
+            "Aviso: el archivo state.json estaba dañado; se respaldó y se restauró la configuración predeterminada."
+        );
+    }
     match command {
         Some(GuiCommands::Clean { mode, quiet: _ }) => {
             let exclusions = state.try_snapshot()?.exclusions;

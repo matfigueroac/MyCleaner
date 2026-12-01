@@ -4,16 +4,20 @@ use crate::engine::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::time::SystemTime;
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+};
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
     size: u64,
     modified: SystemTime,
-    created: SystemTime,
+    created: Option<SystemTime>,
 }
 
 impl Stamp {
@@ -28,7 +32,7 @@ impl Stamp {
         Some(Self {
             size: meta.len(),
             modified: meta.modified().ok()?,
-            created: meta.created().ok()?,
+            created: meta.created().ok(),
         })
     }
 }
@@ -114,8 +118,19 @@ fn verified_copy(path: &str, hash: &str) -> Option<File> {
     let mut file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return None;
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&mut file).ok()?;
     (hasher.finalize().to_hex().as_str() == hash).then_some(file)

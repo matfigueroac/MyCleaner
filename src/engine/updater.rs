@@ -1,7 +1,8 @@
+use crate::engine::process_util::run_command_with_timeout;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutdatedApp {
@@ -35,6 +36,42 @@ fn valid_package_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
 }
 
+fn detect_columns(header: &str) -> Vec<usize> {
+    // WinGet separates table columns with >= 2 spaces, while localized column names
+    // may contain single spaces (e.g. "Versión disponible", "Verfügbare Version").
+    let mut columns = Vec::new();
+    let chars: Vec<char> = header.chars().collect();
+    let mut space_run = 2usize;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            space_run += 1;
+        } else {
+            if space_run >= 2 {
+                columns.push(idx);
+            }
+            space_run = 0;
+        }
+    }
+    if (4..=5).contains(&columns.len()) {
+        return columns;
+    }
+
+    // Fallback: single-space word boundaries for tightly formatted tables.
+    columns.clear();
+    let mut in_word = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_whitespace() && !in_word {
+            columns.push(idx);
+        }
+        in_word = !ch.is_whitespace();
+    }
+    if (4..=5).contains(&columns.len()) {
+        columns
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn parse_winget_output(raw: &str, ignored_ids: &[String]) -> Vec<OutdatedApp> {
     let ignored: HashSet<String> = ignored_ids.iter().map(|s| s.to_lowercase()).collect();
     let mut out = Vec::new();
@@ -46,17 +83,7 @@ pub fn parse_winget_output(raw: &str, ignored_ids: &[String]) -> Vec<OutdatedApp
         let trimmed = line.trim();
         if trimmed.len() >= 10 && trimmed.bytes().all(|b| b == b'-') {
             // WinGet localizes column names. The table retains its column order.
-            columns.clear();
-            let mut in_word = false;
-            for (column, character) in previous.chars().enumerate() {
-                if !character.is_whitespace() && !in_word {
-                    columns.push(column);
-                }
-                in_word = !character.is_whitespace();
-            }
-            if !(4..=5).contains(&columns.len()) {
-                columns.clear();
-            }
+            columns = detect_columns(previous);
         } else if !columns.is_empty() {
             if trimmed.is_empty() {
                 columns.clear();
@@ -99,10 +126,9 @@ pub fn parse_winget_output(raw: &str, ignored_ids: &[String]) -> Vec<OutdatedApp
 }
 
 pub fn scan_updates(ignored_ids: &[String]) -> UpdateScanReport {
-    let output = Command::new("winget")
-        .creation_flags(0x08000000)
-        .args(["upgrade", "--include-unknown", "--disable-interactivity"])
-        .output();
+    let mut cmd = Command::new("winget");
+    cmd.args(["upgrade", "--include-unknown", "--disable-interactivity"]);
+    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(60));
 
     match output {
         Ok(out) => {
@@ -115,7 +141,7 @@ pub fn scan_updates(ignored_ids: &[String]) -> UpdateScanReport {
                 let detail = stderr
                     .lines()
                     .chain(stdout.lines())
-                    .map(str::trim)
+                    .map(|s| s.rsplit('\r').next().unwrap_or(s).trim())
                     .rfind(|s| !s.is_empty())
                     .unwrap_or("WinGet no entregó más información.");
                 Some(format!(
@@ -134,7 +160,7 @@ pub fn scan_updates(ignored_ids: &[String]) -> UpdateScanReport {
         Err(e) => UpdateScanReport {
             apps: Vec::new(),
             winget_available: false,
-            note: Some(format!("WinGet no está disponible: {e}")),
+            note: Some(format!("WinGet no está disponible o tardó demasiado: {e}")),
         },
     }
 }
@@ -150,19 +176,18 @@ pub fn upgrade_apps(ids: &[String]) -> Vec<UpgradeItemResult> {
             });
             continue;
         }
-        let output = Command::new("winget")
-            .creation_flags(0x08000000)
-            .args([
-                "upgrade",
-                "--id",
-                id,
-                "--exact",
-                "--silent",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-                "--disable-interactivity",
-            ])
-            .output();
+        let mut cmd = Command::new("winget");
+        cmd.args([
+            "upgrade",
+            "--id",
+            id,
+            "--exact",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+            "--disable-interactivity",
+        ]);
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(180));
 
         match output {
             Ok(out) => {
@@ -172,16 +197,14 @@ pub fn upgrade_apps(ids: &[String]) -> Vec<UpgradeItemResult> {
                 } else {
                     let err = String::from_utf8_lossy(&out.stderr);
                     let std_out = String::from_utf8_lossy(&out.stdout);
-                    let combined = format!("{std_out} {err}").trim().to_string();
-                    if combined.is_empty() {
-                        format!("WinGet terminó con {}", out.status)
-                    } else {
-                        combined
-                            .lines()
-                            .last()
-                            .unwrap_or("No se pudo actualizar")
-                            .to_string()
-                    }
+                    let detail = err
+                        .lines()
+                        .chain(std_out.lines())
+                        .map(|l| l.rsplit('\r').next().unwrap_or(l).trim())
+                        .rfind(|l| !l.is_empty());
+                    detail
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("WinGet terminó con {}", out.status))
                 };
                 results.push(UpgradeItemResult {
                     id: id.clone(),
@@ -243,5 +266,28 @@ Visual Studio Code            Microsoft.VisualStudioCode  1.94.0       1.95.2   
         assert_eq!(parsed[0].current_version, "131.0");
         assert_eq!(parsed[0].available_version, "132.0.1");
         assert_eq!(parsed[1].id, "Microsoft.VisualStudioCode");
+    }
+
+    #[test]
+    fn parses_multiword_localized_headers_in_spanish_and_german() {
+        let es = "\
+Nombre               Id                   Versión  Versión disponible  Origen
+-----------------------------------------------------------------------------
+Visual Studio Code   Microsoft.VSCode     1.94.0   1.95.2              winget
+";
+        let apps_es = parse_winget_output(es, &[]);
+        assert_eq!(apps_es.len(), 1);
+        assert_eq!(apps_es[0].id, "Microsoft.VSCode");
+        assert_eq!(apps_es[0].available_version, "1.95.2");
+
+        let de = "\
+Name                 ID                   Version  Verfügbare Version  Quelle
+-----------------------------------------------------------------------------
+7-Zip 24.08          7zip.7zip            24.08    24.09               winget
+";
+        let apps_de = parse_winget_output(de, &[]);
+        assert_eq!(apps_de.len(), 1);
+        assert_eq!(apps_de[0].id, "7zip.7zip");
+        assert_eq!(apps_de[0].available_version, "24.09");
     }
 }

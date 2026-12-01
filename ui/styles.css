@@ -28,6 +28,13 @@
   --shadow: 0 2px 6px rgba(56, 46, 34, 0.045), 0 1px 2px rgba(56, 46, 34, 0.03);
   --shadow-hover: 0 8px 22px rgba(46, 56, 44, 0.075), 0 2px 6px rgba(46, 56, 44, 0.04);
   --shadow-pop: 0 16px 40px rgba(32, 39, 32, 0.14), 0 3px 10px rgba(32, 39, 32, 0.06);
+  --amber-glow: rgba(176, 115, 50, 0.45);
+  --green-shadow: rgba(54, 91, 73, 0.24);
+  --accent-shadow: rgba(170, 75, 48, 0.14);
+  --green-hi: #6fa284;
+  --amber-hi: #dfa65d;
+  --accent-hi: #d47255;
+  --backdrop: rgba(24, 30, 24, 0.36);
   --scroll-thumb: rgba(41, 47, 41, 0.16);
   --scroll-thumb-hover: rgba(41, 47, 41, 0.32);
   --scroll-thumb-active: rgba(54, 91, 73, 0.56);
@@ -76,6 +83,13 @@ html[data-theme="dark"] {
   --shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
   --shadow-hover: 0 10px 24px rgba(0, 0, 0, 0.32);
   --shadow-pop: 0 18px 44px rgba(0, 0, 0, 0.48), 0 4px 12px rgba(0, 0, 0, 0.28);
+  --amber-glow: rgba(226, 177, 114, 0.45);
+  --green-shadow: rgba(169, 198, 168, 0.22);
+  --accent-shadow: rgba(240, 167, 131, 0.16);
+  --green-hi: #c3dac2;
+  --amber-hi: #ecc28c;
+  --accent-hi: #f5be9f;
+  --backdrop: rgba(10, 12, 10, 0.62);
   --scroll-thumb: rgba(241, 238, 229, 0.16);
   --scroll-thumb-hover: rgba(241, 238, 229, 0.32);
   --scroll-thumb-active: rgba(169, 198, 168, 0.56);
@@ -490,8 +504,8 @@ nav {
 }
 
 @keyframes pulseDot {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(176, 115, 50, 0.45); }
-  50% { box-shadow: 0 0 0 5px rgba(176, 115, 50, 0); }
+  0%, 100% { box-shadow: 0 0 0 0 var(--amber-glow); }
+  50% { box-shadow: 0 0 0 5px transparent; }
 }
 
 .device-text {
@@ -575,6 +589,8 @@ nav {
   bottom: calc(100% + 10px);
   left: 0;
   width: 274px;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -1153,7 +1169,7 @@ button.drive:hover {
   background: var(--green-hover);
   color: var(--card);
   border-color: var(--green-hover);
-  box-shadow: 0 4px 14px rgba(54, 91, 73, 0.24);
+  box-shadow: 0 4px 14px var(--green-shadow);
   transform: translateY(-1px);
 }
 
@@ -1191,7 +1207,7 @@ html[data-theme="dark"] .hero .primary:hover:not(:disabled) {
   background: var(--accent-bg);
   border-color: var(--accent);
   color: var(--accent);
-  box-shadow: 0 4px 12px rgba(170, 75, 48, 0.14);
+  box-shadow: 0 4px 12px var(--accent-shadow);
 }
 
 .small {
@@ -1670,17 +1686,17 @@ progress::-webkit-progress-bar {
 }
 
 progress::-webkit-progress-value {
-  background: linear-gradient(90deg, var(--green), color-mix(in srgb, var(--green) 80%, #6fa284));
+  background: linear-gradient(90deg, var(--green), color-mix(in srgb, var(--green) 80%, var(--green-hi)));
   border-radius: 99px;
   transition: width 500ms var(--ease);
 }
 
 progress.progress-warn::-webkit-progress-value {
-  background: linear-gradient(90deg, var(--amber), color-mix(in srgb, var(--amber) 75%, #dfa65d));
+  background: linear-gradient(90deg, var(--amber), color-mix(in srgb, var(--amber) 75%, var(--amber-hi)));
 }
 
 progress.progress-high::-webkit-progress-value {
-  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 80%, #d47255));
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 80%, var(--accent-hi)));
 }
 
 /* Drive & RAM Cards */
@@ -1752,7 +1768,7 @@ progress.progress-high::-webkit-progress-value {
   height: 100%;
   flex: 0 1 auto;
   min-width: 0;
-  background: linear-gradient(90deg, var(--green), color-mix(in srgb, var(--green) 80%, #6fa284));
+  background: linear-gradient(90deg, var(--green), color-mix(in srgb, var(--green) 80%, var(--green-hi)));
   border-radius: 99px 0 0 99px;
   transition: width 380ms var(--ease), background 240ms ease, border-radius 220ms ease;
 }
@@ -1762,11 +1778,11 @@ progress.progress-high::-webkit-progress-value {
 }
 
 .drive-bar-used.warn {
-  background: linear-gradient(90deg, var(--amber), color-mix(in srgb, var(--amber) 75%, #dfa65d));
+  background: linear-gradient(90deg, var(--amber), color-mix(in srgb, var(--amber) 75%, var(--amber-hi)));
 }
 
 .drive-bar-used.high {
-  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 80%, #d47255));
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 80%, var(--accent-hi)));
 }
 
 .drive-bar-reclaim {
@@ -1938,6 +1954,11 @@ progress.progress-high::-webkit-progress-value {
   outline: none;
 }
 
+.spark-hit:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .spark-axis {
   display: flex;
   justify-content: space-between;
@@ -1968,7 +1989,7 @@ dialog.cmd-dialog {
 }
 
 dialog.cmd-dialog::backdrop {
-  background: rgba(24, 30, 24, 0.36);
+  background: var(--backdrop);
   backdrop-filter: blur(4px);
 }
 
@@ -2252,7 +2273,7 @@ dialog[open] {
 }
 
 dialog::backdrop {
-  background: rgba(24, 30, 24, 0.38);
+  background: var(--backdrop);
   backdrop-filter: blur(4px);
 }
 

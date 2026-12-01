@@ -125,18 +125,21 @@ const data = {
   page:"deep-clean", system:null, prefs:null, health:null, rules:null, cleanAnalysis:null, cleanIds:new Set(),
   deepReport:null, deepIds:new Set(),
   perf:null, startup:null, updates:null, apps:null, drives:null, disk:null, duplicates:null, issues:null, schedules:null,
-  diskIds:new Set(), regIds:new Set(), updateIds:new Set(), filters:{}, sorts:{}, closedGroups:new Set(),
+  diskIds:new Set(), regIds:new Set(), updateIds:new Set(), filters:{}, sorts:{}, tableLimits:{}, closedGroups:new Set(),
   openDetails:new Set(), confirmMode:null,
   path:"", minMb:"1", busy:{}, errors:{}, results:{}, initFailed:false,
-  profileOpen:false, refreshingSys:false,
+  profileOpen:false, refreshingSys:false, leftoverPending:false, autoUpdatePending:false,
   appUpdate:null, checkingAppUpdate:false, installingAppUpdate:false, workspaceDraft:undefined,
 };
 let handlers = [];
 let dialogPending = false;
 let lastRenderedPage = null;
 let sparkSeq = 0;
+let sysPollTimer = null;
+let searchTimer = null;
 const cacheRequests = new Map();
 const cmdState = { query: "", index: 0, items: [] };
+function invalidateCaches(...keys) { for (const k of keys) data[k] = null; }
 
 const WIN_ICON_MAX = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>';
 const WIN_ICON_RESTORE = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3.6" width="6.4" height="6.4" rx="1"/><path d="M4 3.6V2.6A.9.9 0 0 1 4.9 1.7h4.5a.9.9 0 0 1 .9.9v4.5a.9.9 0 0 1-.9.9h-1"/></svg>';
@@ -398,7 +401,13 @@ async function api(path, body) {
     headers: {"X-MyCleaner-Session":window.myCleanerSession || "", ...(body === undefined ? {} : {"Content-Type":"application/json"})},
     ...(body === undefined ? {} : {body:JSON.stringify(body)}),
   });
+  if (response.status === 401 || response.status === 403) {
+    if (sysPollTimer !== null) { clearInterval(sysPollTimer); sysPollTimer = null; }
+  }
   const result = await response.json().catch(() => null);
+  if (response.status === 401 || response.status === 403) {
+    throw new Error(result?.error || "La sesión local de MyCleaner expiró o no es válida. Reinicia la aplicación.");
+  }
   if (!response.ok || result === null) throw new Error(result?.error || `El servicio local respondió con el código ${response.status}.`);
   return result;
 }
@@ -477,11 +486,11 @@ function formatterDate(timestamp) {
 function filter(key) {return data.filters[key] ||= {query:"", group:"all"};}
 function search(key, placeholder) {
   const f=filter(key);
-  return `<label class="search">${icon("search")}<span class="sr-only">${escapeHtml(placeholder)}</span><input type="search" id="search-${key}" value="${escapeHtml(f.query)}" placeholder="${escapeHtml(placeholder)}" data-input="${bind(input=>{f.query=input.value;redraw();})}"></label>`;
+  return `<label class="search">${icon("search")}<span class="sr-only">${escapeHtml(placeholder)}</span><input type="search" id="search-${key}" value="${escapeHtml(f.query)}" placeholder="${escapeHtml(placeholder)}" data-input="${bind(input=>{f.query=input.value;delete data.tableLimits[key];clearTimeout(searchTimer);searchTimer=setTimeout(()=>redraw(),120);})}"></label>`;
 }
 function chips(key, options) {
   const f=filter(key);
-  return `<div class="filters">${options.map(([id,title])=>`<button type="button" class="chip" aria-pressed="${f.group===id}" data-action="${bind(()=>{f.group=id;redraw();})}">${escapeHtml(title)}</button>`).join("")}</div>`;
+  return `<div class="filters">${options.map(([id,title])=>`<button type="button" class="chip" aria-pressed="${f.group===id}" data-action="${bind(()=>{f.group=id;delete data.tableLimits[key];redraw();})}">${escapeHtml(title)}</button>`).join("")}</div>`;
 }
 function matches(key,...values) { const q=filter(key).query.trim().toLocaleLowerCase(); return !q || values.some(v=>String(v??"").toLocaleLowerCase().includes(q)); }
 function table(key,rows,columns,defaultSort,none="No hay resultados para esta selección.") {
@@ -489,9 +498,14 @@ function table(key,rows,columns,defaultSort,none="No hay resultados para esta se
   const sort=data.sorts[key] ||= [...defaultSort], accessor=columns[sort[0]]?.[1];
   const ordered=accessor ? [...rows].sort((a,b)=>{
     const x=accessor(a), y=accessor(b);
-    return (typeof x==="number" && typeof y==="number" ? x-y : String(x??"").localeCompare(String(y??""),"es",{numeric:true,sensitivity:"base"}))*sort[1];
+    return (typeof x==="number" && typeof y==="number" ? x-y : String(x??"").localeCompare(String(y??""),userLocale,{numeric:true,sensitivity:"base"}))*sort[1];
   }) : rows;
-  return `<div class="table-scroll"><table><thead><tr>${columns.map(([title,get,,cls],i)=>{const c=cls?` class="${cls}"`:"";return get ? `<th scope="col"${c} aria-sort="${sort[0]===i ? (sort[1]>0 ? "ascending":"descending") : "none"}"><button type="button" data-action="${bind(()=>{data.sorts[key]=[i,i===sort[0]?-sort[1]:1];redraw();})}">${escapeHtml(title)} ${sort[0]===i?(sort[1]===1?"↑":"↓"):"↕"}</button></th>` : `<th scope="col"${c}>${escapeHtml(title)}</th>`;}).join("")}</tr></thead><tbody>${ordered.map(r=>`<tr>${columns.map(([,get,cell,cls])=>`<td class="${cls || "col-wrap"}">${cell ? cell(r) : escapeHtml(get(r))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const limit = data.tableLimits[key] || 100;
+  const shown = ordered.slice(0, limit);
+  const moreBtn = ordered.length > limit
+    ? `<div class="section-gap">${button(`Mostrar más (${shown.length} de ${ordered.length})`, () => { data.tableLimits[key] = limit + 100; redraw(); }, "small")}</div>`
+    : "";
+  return `<div class="table-scroll"><table><thead><tr>${columns.map(([title,get,,cls],i)=>{const c=cls?` class="${cls}"`:"";return get ? `<th scope="col"${c} aria-sort="${sort[0]===i ? (sort[1]>0 ? "ascending":"descending") : "none"}"><button type="button" data-action="${bind(()=>{data.sorts[key]=[i,i===sort[0]?-sort[1]:1];redraw();})}">${escapeHtml(title)} ${sort[0]===i?(sort[1]===1?"↑":"↓"):"↕"}</button></th>` : `<th scope="col"${c}>${escapeHtml(title)}</th>`;}).join("")}</tr></thead><tbody>${shown.map(r=>`<tr>${columns.map(([,get,cell,cls])=>`<td class="${cls || "col-wrap"}">${cell ? cell(r) : escapeHtml(get(r))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>${moreBtn}`;
 }
 function named(name,info) {return `<strong>${escapeHtml(name)}</strong>${info ? `<div class="meta">${escapeHtml(info)}</div>` : ""}`;}
 function badge(value,tone=""){
@@ -614,6 +628,7 @@ function renderProfilePopover() {
   if (!pop) return;
   pop.hidden = !data.profileOpen;
   if (!data.profileOpen) return;
+  if (pop.contains(document.activeElement)) return;
 
   const s = data.system;
   const stats = data.prefs?.stats;
@@ -677,7 +692,6 @@ async function checkAppUpdate(quiet = false) {
     renderAppUpdatePill();
     if (!quiet) {
       remember("settings", info.message);
-      notice(info.message);
     }
   } catch (e) {
     if (!quiet) notice(e.message, true);
@@ -701,8 +715,13 @@ async function installAppUpdate() {
   redraw();
   try {
     const res = await api("app-update/install", {});
-    notice(res.message);
     remember("settings", res.message);
+    setTimeout(() => {
+      if (data.installingAppUpdate) {
+        data.installingAppUpdate = false;
+        redraw();
+      }
+    }, 4000);
   } catch (e) {
     data.installingAppUpdate = false;
     notice(e.message, true);
@@ -719,17 +738,20 @@ async function openAppReleasePage(url) {
 }
 
 async function refreshSystemInfo(quiet = true) {
-  if (data.refreshingSys) return;
+  if (data.refreshingSys) return false;
   data.refreshingSys = true;
   if (data.profileOpen) renderProfilePopover();
+  let ok = false;
   try {
     data.system = await api("system-info");
+    ok = true;
   } catch (e) {
     if (!quiet) notice(e.message, true);
   } finally {
     data.refreshingSys = false;
     renderDevice();
   }
+  return ok;
 }
 
 async function loadPage(page) {
@@ -799,7 +821,7 @@ function overview() {
   const runOverviewClean = async () => {
     data.confirmMode = null;
     await work("health-check","Limpiando los archivos revisados…",async()=>{
-      const rep=await api("health-check/fix",{}); data.health=null;data.cleanAnalysis=null;
+      const rep=await api("health-check/fix",{}); invalidateCaches("health","cleanAnalysis","deepReport","drives");
       remember("health-check",cleanSummary(rep));await prefs();
     });
   };
@@ -807,7 +829,7 @@ function overview() {
     data.confirmMode = data.confirmMode === "health-check" ? null : "health-check";
     redraw();
   },"",{id:"hc-fix-btn"}):"";
-  const confirmStrip = h && total>0 && data.confirmMode === "health-check" ? `<section class="inline-confirm" id="hc-confirm">
+  const confirmStrip = h && total>0 && data.confirmMode === "health-check" ? `<section class="inline-confirm" id="hc-confirm" role="region" aria-label="Confirmar limpieza general">
     <div class="inline-confirm-head">
       <div class="inline-confirm-title">
         <span class="icon-well">${icon("clean")}</span>
@@ -901,7 +923,14 @@ function syncDeepCleanPreview() {
   if (cleanBtn) cleanBtn.disabled = !selectedItems.length;
   const summaryEl = $("dc-summary");
   if (summaryEl) {
-    summaryEl.innerHTML = `<strong>${selectedItems.length}</strong> elementos marcados · <strong>${bytes(selectedBytes)}</strong> en ${number.format(selectedFiles)} archivos`;
+    const f = filter("deep");
+    const shownIds = new Set(items.filter(i =>
+      (f.group === "all" || f.group === i.phase) &&
+      matches("deep", i.name, i.description, i.path, i.phase_label, i.safety_label)
+    ).map(i => i.id));
+    const hiddenSel = selectedItems.filter(i => !shownIds.has(i.id)).length;
+    const hiddenNote = hiddenSel ? ` <span class="meta">(+${hiddenSel} ocultos por el filtro)</span>` : "";
+    summaryEl.innerHTML = `<strong>${selectedItems.length}</strong> elementos marcados · <strong>${bytes(selectedBytes)}</strong> en ${number.format(selectedFiles)} archivos${hiddenNote}`;
   }
 
   document.querySelectorAll("[data-deep-item]").forEach(cb => {
@@ -927,12 +956,14 @@ function deepCleanView() {
   const key = "deep", f = filter(key), sel = data.deepIds;
   const phaseOrder = ["system_caches", "dev_caches", "build_artifacts", "old_versions", "old_logs"];
   const items = r.items || [];
-  const selectableAll = items.filter(i => !(i.blocked_by_processes || []).length);
   const shown = items.filter(i =>
     (f.group === "all" || f.group === i.phase) &&
     matches(key, i.name, i.description, i.path, i.phase_label, i.safety_label)
   );
+  const shownSet = new Set(shown.map(i => i.id));
+  const selectableShown = shown.filter(i => !(i.blocked_by_processes || []).length);
   const selectedItems = items.filter(i => sel.has(i.id) && !(i.blocked_by_processes || []).length);
+  const hiddenSelected = selectedItems.filter(i => !shownSet.has(i.id)).length;
   const selectedBytes = selectedItems.reduce((sum, i) => sum + (Number(i.total_bytes) || 0), 0);
   const selectedFiles = selectedItems.reduce((sum, i) => sum + (Number(i.file_count) || 0), 0);
 
@@ -952,9 +983,7 @@ function deepCleanView() {
     data.confirmMode = null;
     await work("deep-clean", "Ejecutando limpieza profunda segura…", async () => {
       const rep = await api("deep-clean/clean", { item_ids: currentSelected.map(i => i.id) });
-      data.health = null;
-      data.cleanAnalysis = null;
-      data.drives = null;
+      invalidateCaches("health", "cleanAnalysis", "drives");
       const cBefore = rep.drive_c_before_free || 0;
       const cAfter = rep.drive_c_after_free || 0;
       const cInfo = rep.drive_c_total ? ` Disco C: ${bytes(cBefore)} → ${bytes(cAfter)} libres.` : "";
@@ -1070,12 +1099,12 @@ function deepCleanView() {
     <div class="toolbar">
       ${search(key, "Buscar por nombre, carpeta o categoría")}
       ${button("Recomendados seguros", () => { data.deepIds.clear(); items.filter(i => i.recommended && !(i.blocked_by_processes || []).length).forEach(i => data.deepIds.add(i.id)); syncDeepCleanPreview(); }, "small")}
-      ${button("Seleccionar todo", () => { data.deepIds.clear(); selectableAll.forEach(i => data.deepIds.add(i.id)); syncDeepCleanPreview(); }, "small")}
+      ${button("Seleccionar visibles", () => { data.deepIds.clear(); selectableShown.forEach(i => data.deepIds.add(i.id)); syncDeepCleanPreview(); }, "small")}
       ${button("Quitar selección", () => { data.deepIds.clear(); syncDeepCleanPreview(); }, "small")}
     </div>
     ${chips(key, [["all", "Todas"], ...presentPhases.map(p => [p, translate(p)])])}
     <div class="selection">
-      <span id="dc-summary"><strong>${selectedItems.length}</strong> elementos marcados · <strong>${bytes(selectedBytes)}</strong> en ${number.format(selectedFiles)} archivos</span>
+      <span id="dc-summary"><strong>${selectedItems.length}</strong> elementos marcados · <strong>${bytes(selectedBytes)}</strong> en ${number.format(selectedFiles)} archivos${hiddenSelected ? ` <span class="meta">(+${hiddenSelected} ocultos por el filtro)</span>` : ""}</span>
       <div class="actions">
         ${button("Limpiar seleccionados", openDeepConfirm, "primary", {id:"dc-clean", disabled:!selectedItems.length, icon:"deep"})}
       </div>
@@ -1103,18 +1132,20 @@ function cleanView(){
     const ids=[...sel];
     data.confirmMode=null;
     await work("custom-clean","Limpiando la selección…",async()=>{
-      const rep=await api("cleaner/clean",{rule_ids:ids});data.health=null; data.cleanAnalysis=null;
+      const rep=await api("cleaner/clean",{rule_ids:ids});invalidateCaches("health","cleanAnalysis","deepReport","drives");
       const notes=[...new Set((rep.results||[]).map(r=>r.note).filter(Boolean))];
       remember("custom-clean",`${cleanSummary(rep)}${notes.length?" "+notes.join(" · "):""}`);await prefs();
     });
   };
+  const shownSet = new Set(shown.map(r=>r.id));
+  const hiddenSelected = [...sel].filter(id=>!shownSet.has(id)).length;
   const selectedRules = all.filter(r=>sel.has(r.id));
   const effects = selectedRules.filter(r=>r.warning).map(r=>`${r.name} — ${r.warning}`);
-  const confirmCleanPanel = res && sel.size && data.confirmMode === "custom-clean" ? `<div class="inline-confirm" id="cc-confirm">
+  const confirmCleanPanel = res && sel.size && data.confirmMode === "custom-clean" ? `<div class="inline-confirm" id="cc-confirm" role="region" aria-label="Confirmar limpieza personalizada">
     <div class="inline-confirm-head">
       <div class="inline-confirm-title">
         <span class="icon-well">${icon("clean")}</span>
-        <div><h3>Confirmar limpieza personalizada</h3><small>${sel.size} reglas · ${bytes(res.total_bytes)} en ${number.format(res.total_files)} archivos</small></div>
+        <div><h3>Confirmar limpieza personalizada</h3><small>${sel.size} reglas${hiddenSelected?` (+${hiddenSelected} ocultas por el filtro)`:""} · ${bytes(res.total_bytes)} en ${number.format(res.total_files)} archivos</small></div>
       </div>
       <button type="button" class="icon-button" aria-label="Cancelar confirmación" data-action="${bind(()=>{data.confirmMode=null;redraw();})}">${icon("close")}</button>
     </div>
@@ -1134,7 +1165,7 @@ function cleanView(){
     <div class="toolbar">${search(key,"Buscar una regla o aplicación")}${button("Predeterminadas",()=>changeRules(()=>{data.cleanIds=new Set(all.filter(r=>r.default_enabled).map(r=>r.id));}),"small")}
     ${button("Seleccionar todas",()=>changeRules(()=>{data.cleanIds=new Set(all.map(r=>r.id));}),"small")}${button("Quitar selección",()=>changeRules(()=>sel.clear()),"small")}</div>
     ${chips(key,[["all","Todas"],["detected","Detectadas"],...cats.map(c=>[c,translate(c)])])}
-    <div class="selection"><span><strong>${sel.size}</strong> reglas seleccionadas${res?` · ${bytes(res.total_bytes)} en ${number.format(res.total_files)} archivos`:""}</span><div class="actions">
+    <div class="selection"><span><strong>${sel.size}</strong> reglas seleccionadas${hiddenSelected?` <span class="meta">(+${hiddenSelected} ocultas por el filtro)</span>`:""}${res?` · ${bytes(res.total_bytes)} en ${number.format(res.total_files)} archivos`:""}</span><div class="actions">
     ${button("Analizar selección",()=>work("custom-clean","Analizando las reglas seleccionadas…",()=>analyze([...sel])),res?"":"primary",{id:"cc-analyze",disabled:!sel.size,icon:"scan"})}
     ${button("Limpiar selección",()=>{data.confirmMode=data.confirmMode==="custom-clean"?null:"custom-clean";redraw();},"primary",{id:"cc-clean",disabled:!res||!sel.size})}</div></div>
     ${confirmCleanPanel}${activeWarning(res?.running_processes,res?.closable_processes,"custom-clean",()=>analyze([...sel]))}${groups||empty("No se encontraron reglas para este filtro.")}</section>`;
@@ -1230,7 +1261,7 @@ function uninstaller(){
   const key="apps",f=filter(key),rows=data.apps.filter(a=>matches(key,a.name,a.publisher,a.id)&&(f.group==="all"||f.group==="large"&&a.estimated_bytes>=100*1024*1024||f.group==="silent"&&a.quiet_uninstall_string));
   async function uninstall(a,silent){
     if(!await dialog(silent?"Desinstalación silenciosa":"Abrir desinstalador",`<p>${silent?"Se iniciará la desinstalación silenciosa de":"Windows abrirá el desinstalador de"} <strong>${escapeHtml(a.name)}</strong>.${silent?" Puede ejecutarse sin más confirmaciones.":""}</p>`,silent?"Desinstalar":"Abrir desinstalador",true))return;
-    await work("uninstaller","Abriendo el desinstalador…",async()=>{const result=await api("uninstaller/uninstall",{id:a.id,silent});remember("uninstaller",result.message);});
+    await work("uninstaller","Abriendo el desinstalador…",async()=>{const result=await api("uninstaller/uninstall",{id:a.id,silent});invalidateCaches("apps","startup","perf","updates");remember("uninstaller",result.message);});
   }
   return panel("Programas instalados",`<div class="toolbar">${search(key,"Buscar programa o editor")}${refreshPage("apps","uninstaller/list")}</div>
   ${chips(key,[["all","Todos"],["large","Desde 100 MiB"],["silent","Con modo silencioso"]])}
@@ -1239,7 +1270,7 @@ function uninstaller(){
     ["Versión",a=>a.version||"—",null,"col-nowrap col-num"],
     ["Tamaño",a=>a.estimated_bytes,a=>a.estimated_bytes?bytes(a.estimated_bytes):"—","col-nowrap col-num"],
     ["Instalación",a=>a.install_date||"—",null,"col-nowrap col-num"],
-    ["Opciones",null,a=>`<div class="actions">${a.install_location?button("Carpeta",async()=>{const folders=await api("uninstaller/leftovers",{install_location:a.install_location});await dialog(a.name,folders.length?list(folders):"<p>La carpeta de instalación registrada no está disponible.</p>",null,false,{icon:"folder",eyebrow:"Ubicación instalada"});},"small"):""}${a.quiet_uninstall_string?button("Silenciosa",()=>uninstall(a,true),"small"):""}${button("Desinstalar",()=>uninstall(a,false),"small danger")}</div>`,"col-actions"],
+    ["Opciones",null,a=>`<div class="actions">${a.install_location?button("Carpeta",async()=>{if(data.leftoverPending)return;data.leftoverPending=true;try{const folders=await api("uninstaller/leftovers",{install_location:a.install_location});await dialog(a.name,folders.length?list(folders):"<p>La carpeta de instalación registrada no está disponible.</p>",null,false,{icon:"folder",eyebrow:"Ubicación instalada"});}finally{data.leftoverPending=false;}},"small"):""}${a.quiet_uninstall_string?button("Silenciosa",()=>uninstall(a,true),"small"):""}${button("Desinstalar",()=>uninstall(a,false),"small danger")}</div>`,"col-actions"],
   ],[2,-1])}`,badge(`${data.apps.length} programas`));
 }
 async function scanDisk(duplicates,previousRoot) {
@@ -1260,7 +1291,7 @@ async function recycle(){
   await work("disk","Moviendo los archivos seleccionados…",async()=>{
     const rep=await api("disk/delete-files",{paths,use_recycle_bin:true});
     remember("disk",`Enviados a la papelera: ${rep.deleted_count} (${bytes(rep.bytes_recycled)}). Sin mover: ${rep.failed_count}.`);
-    data.diskIds.clear();data.disk=data.duplicates=null;data.drives=await api("disk/drives");
+    data.diskIds.clear();data.disk=data.duplicates=null;invalidateCaches("deepReport","health","cleanAnalysis");data.drives=await api("disk/drives");
   });
 }
 function disk(){
@@ -1279,10 +1310,12 @@ function disk(){
 function diskReport(r){
   const key="files",f=filter(key),set=data.diskIds;
   const files=r.largest_files.filter(x=>matches(key,x.path,x.name)&&(f.group==="all"||f.group===x.category));
+  const shownSet=new Set(files.map(x=>x.path));
+  const hiddenSel=[...set].filter(p=>!shownSet.has(p)).length;
   return panel(`Contenido de ${r.root}`,`<div class="meta">${number.format(r.total_files)} archivos · ${bytes(r.total_bytes)} · ${number.format(r.elapsed_ms/1000)} s</div>
     ${table("categories",r.categories,[["Tipo",x=>translate(x.category),null,"col-wrap"],["Archivos",x=>x.file_count,x=>number.format(x.file_count),"col-nowrap col-num"],["Tamaño",x=>x.total_bytes,x=>bytes(x.total_bytes),"col-nowrap col-num"]],[2,-1],"La ubicación no contiene archivos accesibles.")}
     ${r.top_folders?.length?`<details class="group"><summary>Carpetas con mayor tamaño</summary>${table("folders",r.top_folders,[["Carpeta",x=>x.path,null,"col-wrap"],["Archivos",x=>x.file_count,x=>number.format(x.file_count),"col-nowrap col-num"],["Tamaño",x=>x.total_bytes,x=>bytes(x.total_bytes),"col-nowrap col-num"]],[2,-1])}</details>`:""}`)
-    +panel("Archivos más grandes",`<div class="toolbar">${search(key,"Buscar en los archivos del análisis")}${button(`Mover a la papelera (${set.size})`,recycle,"danger",{disabled:!set.size})}</div>
+    +panel("Archivos más grandes",`<div class="toolbar">${search(key,"Buscar en los archivos del análisis")}${button(`Mover a la papelera (${set.size})`,recycle,"danger",{disabled:!set.size})}${hiddenSel?`<span class="meta">(+${hiddenSel} ocultos por el filtro)</span>`:""}</div>
     ${chips(key,[["all","Todos"],...r.categories.map(c=>[c.category,translate(c.category)])])}
     ${table(key,files,[["Elegir",null,x=>checkbox(x.path,set.has(x.path),v=>{toggle(set,x.path,v);redraw();}),"col-check"],["Archivo",x=>x.name,x=>named(x.name,x.path),"col-wrap"],["Tipo",x=>translate(x.category),x=>badge(translate(x.category),"muted"),"col-nowrap"],["Tamaño",x=>x.size,x=>bytes(x.size),"col-nowrap col-num"]],[3,-1])}`);
 }
@@ -1303,6 +1336,8 @@ function registry(){
   const rows=data.issues, key="reg",set=data.regIds,f=filter(key);
   if(!rows)return panel("Comprobar referencias",`<p class="muted">Comprueba qué entradas apuntan a archivos o carpetas que Windows ya no encuentra.</p><div class="buttons section-gap">${button("Analizar registro",scanRegistry,"primary",{id:"reg-scan",icon:"scan"})}</div>`);
   const categories=[...new Set(rows.map(r=>r.category))],visible=rows.filter(r=>(f.group==="all"||f.group===r.category)&&matches(key,r.category,r.key_path,r.value_name,r.reason));
+  const visibleSet=new Set(visible.map(r=>r.id));
+  const hiddenSel=[...set].filter(id=>!visibleSet.has(id)).length;
   const fix=async()=>{
     const selected=rows.filter(r=>set.has(r.id));
     if(!await dialog("Respaldar y reparar",`<p>MyCleaner guardará un respaldo .reg antes de eliminar las ${selected.length} referencias seleccionadas.</p>${list(selected.map(r=>`${r.hive}\\${r.key_path}${r.value_name?" → "+r.value_name:""}`))}`,"Respaldar y reparar",true))return;
@@ -1314,7 +1349,7 @@ function registry(){
   };
   return panel("Referencias encontradas",`<div class="toolbar">${search(key,"Buscar clave, valor o motivo")}${button("Volver a analizar",scanRegistry,"",{id:"reg-scan",icon:"update"})}</div>
   ${chips(key,[["all","Todas"],...categories.map(c=>[c,translate(c)])])}
-  ${rows.length?`<div class="selection"><label class="choice">${checkbox("Marcar visibles",!!visible.length&&visible.every(r=>set.has(r.id)),v=>{visible.forEach(r=>toggle(set,r.id,v));redraw();})}Marcar visibles</label>${button(`Respaldar y reparar (${set.size})`,fix,"danger",{disabled:!set.size})}</div>`:""}
+  ${rows.length?`<div class="selection"><label class="choice">${checkbox("Marcar visibles",!!visible.length&&visible.every(r=>set.has(r.id)),v=>{visible.forEach(r=>toggle(set,r.id,v));redraw();})}Marcar visibles${hiddenSel?` <span class="meta">(+${hiddenSel} ocultas por el filtro)</span>`:""}</label>${button(`Respaldar y reparar (${set.size})`,fix,"danger",{disabled:!set.size})}</div>`:""}
   ${table(key,visible,[
     ["Elegir",null,r=>checkbox(r.key_path,set.has(r.id),v=>{toggle(set,r.id,v);redraw();}),"col-check"],
     ["Categoría",r=>translate(r.category),r=>badge(translate(r.category),"muted"),"col-nowrap"],
@@ -1360,11 +1395,18 @@ function settings(){
       </div>
       ${upd?.sha256 ? `<div class="status-line"><span>Verificación SHA-256</span><code class="mono-sm">${escapeHtml(upd.sha256.slice(0, 16))}…</code></div>` : ""}
       <label class="toggle-row">
-        <input type="checkbox" ${autoUpd ? "checked" : ""} data-change="${bind(async el => {
-          await api("settings/auto-update", { enabled: el.checked });
-          await prefs();
-          notice(el.checked ? "Comprobación automática de actualizaciones activada." : "Comprobación automática desactivada.");
-          redraw();
+        <input type="checkbox" ${autoUpd ? "checked" : ""} ${data.autoUpdatePending ? "disabled" : ""} data-change="${bind(async el => {
+          if (data.autoUpdatePending) return;
+          data.autoUpdatePending = true;
+          el.disabled = true;
+          try {
+            await api("settings/auto-update", { enabled: el.checked });
+            await prefs();
+            notice(el.checked ? "Comprobación automática de actualizaciones activada." : "Comprobación automática desactivada.");
+          } finally {
+            data.autoUpdatePending = false;
+            redraw();
+          }
         })}">
         <span>Comprobar nuevas versiones de MyCleaner en GitHub al abrir la aplicación</span>
       </label>
@@ -1491,7 +1533,7 @@ function buildCommands() {
       icon: "refresh",
       meta: "Equipo",
       keywords: "refrescar ram memoria sistema telemetria",
-      run: () => { void refreshSystemInfo(false).then(() => notice("Estado del equipo actualizado.")); },
+      run: () => { void refreshSystemInfo(false).then(ok => { if (ok) notice("Estado del equipo actualizado."); }); },
     },
     {
       id: "act-check-app-update",
@@ -1577,6 +1619,7 @@ function renderCommandPalette() {
 
   if (!filtered.length) {
     listEl.innerHTML = `<div class="cmd-empty">No hay comandos que coincidan con «${escapeHtml(cmdState.query)}».</div>`;
+    $("cmd-input")?.removeAttribute("aria-activedescendant");
     return;
   }
 
@@ -1818,7 +1861,7 @@ async function initialize(){
   }
 
   // Gentle background telemetry refresh for the dynamic profile widget
-  setInterval(() => {
+  sysPollTimer = setInterval(() => {
     if (document.visibilityState === "visible" && !Object.keys(data.busy).length) {
       void refreshSystemInfo(true);
     }

@@ -291,7 +291,7 @@ fn drive_c_stats() -> (u64, u64) {
 }
 
 fn resolve_workspace_roots(configured: &[String]) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for raw in configured {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -299,16 +299,22 @@ fn resolve_workspace_roots(configured: &[String]) -> Vec<PathBuf> {
         }
         let c = PathBuf::from(trimmed);
         if c.is_dir() && cleaner::is_safe_path(&c) && cleaner::plain_path(&c) {
-            let norm = c.to_string_lossy().to_lowercase();
-            if !roots
-                .iter()
-                .any(|r: &PathBuf| r.to_string_lossy().to_lowercase() == norm)
-            {
-                roots.push(c);
-            }
+            let norm = cleaner::normalize_existing(&c);
+            candidates.push((norm, c));
         }
     }
-    roots
+    // Sort shortest first so parent workspace roots supersede nested child paths.
+    candidates.sort_by_key(|(norm, _)| norm.len());
+    let mut kept: Vec<(String, PathBuf)> = Vec::new();
+    for (norm, path) in candidates {
+        if !kept
+            .iter()
+            .any(|(parent, _)| cleaner::within(&norm, parent))
+        {
+            kept.push((norm, path));
+        }
+    }
+    kept.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Extracts a `(product_template, parsed_version_tuple)` from a versioned name
@@ -777,7 +783,6 @@ pub fn scan_deep_clean(
         "opera.cache",
         "operagx.cache",
         "firefox.cache",
-        "win.user_temp",
         "win.user_temp_recent",
         "win.sys_temp",
         "win.thumbnails",
@@ -979,6 +984,14 @@ fn clean_tree_safe(
                 continue;
             }
         }
+        if let Some(age) = min_age {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !cleaner::old_enough(&meta, Some(age)) {
+                continue;
+            }
+        }
         if let Some(size) = cleaner::remove_candidate(p, min_age) {
             bytes_freed += size;
             files_deleted += 1;
@@ -986,7 +999,7 @@ fn clean_tree_safe(
             files_skipped += 1;
         }
     }
-    cleaner::remove_empty_subdirs(root, remove_root);
+    cleaner::remove_empty_subdirs(root, remove_root, exclusions, true);
     (bytes_freed, files_deleted, files_skipped)
 }
 
@@ -1013,197 +1026,235 @@ impl DeepCleanSession {
 
         let start = Instant::now();
         let (drive_c_before_free, drive_c_total) = drive_c_stats();
-        let active_procs = cleaner::running_process_names();
 
-        let results: Vec<DeepCleanItemResult> = selected
-            .par_iter()
-            .map(|(id, stored)| match &stored.action {
-                DeepAction::CleanerRule { rule_id } => {
-                    let rep = cleaner::clean_rules(vec![rule_id.clone()], exclusions);
-                    let note = rep.results.into_iter().find_map(|r| r.note);
-                    DeepCleanItemResult {
-                        id: id.clone(),
-                        name: stored.name.clone(),
-                        bytes_freed: rep.bytes_freed,
-                        files_deleted: rep.files_deleted,
-                        files_skipped: rep.files_skipped,
-                        note,
-                    }
-                }
-                DeepAction::DirectoryTree {
-                    path,
-                    remove_root,
-                    min_age,
-                    respect_protected_exts,
-                    process_names,
-                } => {
-                    let blocked: Vec<_> = process_names
-                        .iter()
-                        .filter(|p| active_procs.contains(&p.to_lowercase()))
-                        .cloned()
-                        .collect();
-                    if !blocked.is_empty() {
-                        return DeepCleanItemResult {
-                            id: id.clone(),
-                            name: stored.name.clone(),
-                            bytes_freed: 0,
-                            files_deleted: 0,
-                            files_skipped: 0,
-                            note: Some(format!(
-                                "Omitido por proceso activo: {}",
-                                blocked.join(", ")
-                            )),
-                        };
-                    }
-                    let (b, d, s) = clean_tree_safe(
-                        path,
-                        *remove_root,
-                        *min_age,
-                        *respect_protected_exts,
-                        None,
-                        exclusions,
-                    );
-                    DeepCleanItemResult {
-                        id: id.clone(),
-                        name: stored.name.clone(),
-                        bytes_freed: b,
-                        files_deleted: d,
-                        files_skipped: s,
+        let mut rule_items: Vec<(String, StoredItem, String)> = Vec::new();
+        let mut other_items: Vec<(String, StoredItem)> = Vec::new();
+        for (id, stored) in selected {
+            if let DeepAction::CleanerRule { rule_id } = &stored.action {
+                let rid = rule_id.clone();
+                rule_items.push((id, stored, rid));
+            } else {
+                other_items.push((id, stored));
+            }
+        }
+
+        let mut results: Vec<DeepCleanItemResult> = Vec::new();
+        if !rule_items.is_empty() {
+            let rule_ids: Vec<String> = rule_items.iter().map(|(_, _, rid)| rid.clone()).collect();
+            let rep = cleaner::clean_rules(rule_ids, exclusions);
+            let mut by_rule: HashMap<String, cleaner::RuleCleanResult> =
+                rep.results.into_iter().map(|r| (r.id.clone(), r)).collect();
+            for (id, stored, rid) in rule_items {
+                if let Some(r) = by_rule.remove(&rid) {
+                    results.push(DeepCleanItemResult {
+                        id,
+                        name: stored.name,
+                        bytes_freed: r.bytes_freed,
+                        files_deleted: r.files_deleted,
+                        files_skipped: r.files_skipped,
+                        note: r.note,
+                    });
+                } else {
+                    results.push(DeepCleanItemResult {
+                        id,
+                        name: stored.name,
+                        bytes_freed: 0,
+                        files_deleted: 0,
+                        files_skipped: 0,
                         note: None,
-                    }
+                    });
                 }
-                DeepAction::SingleFile {
-                    path,
-                    process_names,
-                } => {
-                    let blocked: Vec<_> = process_names
-                        .iter()
-                        .filter(|p| active_procs.contains(&p.to_lowercase()))
-                        .cloned()
-                        .collect();
-                    if !blocked.is_empty() {
-                        return DeepCleanItemResult {
-                            id: id.clone(),
-                            name: stored.name.clone(),
-                            bytes_freed: 0,
-                            files_deleted: 0,
-                            files_skipped: 1,
-                            note: Some(format!(
-                                "Omitido por proceso activo: {}",
-                                blocked.join(", ")
-                            )),
-                        };
-                    }
-                    if cleaner::is_excluded(path, exclusions) {
-                        return DeepCleanItemResult {
-                            id: id.clone(),
-                            name: stored.name.clone(),
-                            bytes_freed: 0,
-                            files_deleted: 0,
-                            files_skipped: 1,
-                            note: Some("Protegido por exclusión.".into()),
-                        };
-                    }
-                    if let Some(size) = cleaner::remove_candidate(path, None) {
+            }
+        }
+
+        if !other_items.is_empty() {
+            let active_procs = cleaner::running_process_names();
+            let other_results: Vec<DeepCleanItemResult> = other_items
+                .par_iter()
+                .map(|(id, stored)| match &stored.action {
+                    DeepAction::CleanerRule { .. } => unreachable!(),
+                    DeepAction::DirectoryTree {
+                        path,
+                        remove_root,
+                        min_age,
+                        respect_protected_exts,
+                        process_names,
+                    } => {
+                        let blocked: Vec<_> = process_names
+                            .iter()
+                            .filter(|p| active_procs.contains(&p.to_lowercase()))
+                            .cloned()
+                            .collect();
+                        if !blocked.is_empty() {
+                            return DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: 0,
+                                files_deleted: 0,
+                                files_skipped: 0,
+                                note: Some(format!(
+                                    "Omitido por proceso activo: {}",
+                                    blocked.join(", ")
+                                )),
+                            };
+                        }
+                        let (b, d, s) = clean_tree_safe(
+                            path,
+                            *remove_root,
+                            *min_age,
+                            *respect_protected_exts,
+                            None,
+                            exclusions,
+                        );
                         DeepCleanItemResult {
                             id: id.clone(),
                             name: stored.name.clone(),
-                            bytes_freed: size,
-                            files_deleted: 1,
-                            files_skipped: 0,
+                            bytes_freed: b,
+                            files_deleted: d,
+                            files_skipped: s,
                             note: None,
                         }
-                    } else {
+                    }
+                    DeepAction::SingleFile {
+                        path,
+                        process_names,
+                    } => {
+                        let blocked: Vec<_> = process_names
+                            .iter()
+                            .filter(|p| active_procs.contains(&p.to_lowercase()))
+                            .cloned()
+                            .collect();
+                        if !blocked.is_empty() {
+                            return DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: 0,
+                                files_deleted: 0,
+                                files_skipped: 1,
+                                note: Some(format!(
+                                    "Omitido por proceso activo: {}",
+                                    blocked.join(", ")
+                                )),
+                            };
+                        }
+                        if cleaner::is_excluded(path, exclusions) {
+                            return DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: 0,
+                                files_deleted: 0,
+                                files_skipped: 1,
+                                note: Some("Protegido por exclusión.".into()),
+                            };
+                        }
+                        if let Some(size) = cleaner::remove_candidate(path, None) {
+                            DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: size,
+                                files_deleted: 1,
+                                files_skipped: 0,
+                                note: None,
+                            }
+                        } else {
+                            DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: 0,
+                                files_deleted: 0,
+                                files_skipped: 1,
+                                note: Some("Archivo en uso o no disponible.".into()),
+                            }
+                        }
+                    }
+                    DeepAction::DirectoryGroup {
+                        paths,
+                        remove_roots,
+                        process_names,
+                    } => {
+                        let blocked: Vec<_> = process_names
+                            .iter()
+                            .filter(|p| active_procs.contains(&p.to_lowercase()))
+                            .cloned()
+                            .collect();
+                        if !blocked.is_empty() {
+                            return DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: 0,
+                                files_deleted: 0,
+                                files_skipped: 0,
+                                note: Some(format!(
+                                    "Omitido por proceso activo: {}",
+                                    blocked.join(", ")
+                                )),
+                            };
+                        }
+                        let mut tb = 0u64;
+                        let mut td = 0u64;
+                        let mut ts = 0u64;
+                        for p in paths {
+                            let (b, d, s) =
+                                clean_tree_safe(p, *remove_roots, None, false, None, exclusions);
+                            tb += b;
+                            td += d;
+                            ts += s;
+                        }
                         DeepCleanItemResult {
                             id: id.clone(),
                             name: stored.name.clone(),
-                            bytes_freed: 0,
-                            files_deleted: 0,
-                            files_skipped: 1,
-                            note: Some("Archivo en uso o no disponible.".into()),
+                            bytes_freed: tb,
+                            files_deleted: td,
+                            files_skipped: ts,
+                            note: None,
                         }
                     }
-                }
-                DeepAction::DirectoryGroup {
-                    paths,
-                    remove_roots,
-                    process_names,
-                } => {
-                    let blocked: Vec<_> = process_names
-                        .iter()
-                        .filter(|p| active_procs.contains(&p.to_lowercase()))
-                        .cloned()
-                        .collect();
-                    if !blocked.is_empty() {
-                        return DeepCleanItemResult {
+                    DeepAction::AgedFilesInDir {
+                        path,
+                        min_age,
+                        extensions,
+                        process_names,
+                    } => {
+                        let blocked: Vec<_> = process_names
+                            .iter()
+                            .filter(|p| active_procs.contains(&p.to_lowercase()))
+                            .cloned()
+                            .collect();
+                        if !blocked.is_empty() {
+                            return DeepCleanItemResult {
+                                id: id.clone(),
+                                name: stored.name.clone(),
+                                bytes_freed: 0,
+                                files_deleted: 0,
+                                files_skipped: 0,
+                                note: Some(format!(
+                                    "Omitido por proceso activo: {}",
+                                    blocked.join(", ")
+                                )),
+                            };
+                        }
+                        let age = (*min_age > Duration::ZERO).then_some(*min_age);
+                        let (b, d, s) = clean_tree_safe(
+                            path,
+                            false,
+                            age,
+                            false,
+                            extensions.as_deref(),
+                            exclusions,
+                        );
+                        DeepCleanItemResult {
                             id: id.clone(),
                             name: stored.name.clone(),
-                            bytes_freed: 0,
-                            files_deleted: 0,
-                            files_skipped: 0,
-                            note: Some(format!(
-                                "Omitido por proceso activo: {}",
-                                blocked.join(", ")
-                            )),
-                        };
+                            bytes_freed: b,
+                            files_deleted: d,
+                            files_skipped: s,
+                            note: None,
+                        }
                     }
-                    let mut tb = 0u64;
-                    let mut td = 0u64;
-                    let mut ts = 0u64;
-                    for p in paths {
-                        let (b, d, s) =
-                            clean_tree_safe(p, *remove_roots, None, false, None, exclusions);
-                        tb += b;
-                        td += d;
-                        ts += s;
-                    }
-                    DeepCleanItemResult {
-                        id: id.clone(),
-                        name: stored.name.clone(),
-                        bytes_freed: tb,
-                        files_deleted: td,
-                        files_skipped: ts,
-                        note: None,
-                    }
-                }
-                DeepAction::AgedFilesInDir {
-                    path,
-                    min_age,
-                    extensions,
-                    process_names,
-                } => {
-                    let blocked: Vec<_> = process_names
-                        .iter()
-                        .filter(|p| active_procs.contains(&p.to_lowercase()))
-                        .cloned()
-                        .collect();
-                    if !blocked.is_empty() {
-                        return DeepCleanItemResult {
-                            id: id.clone(),
-                            name: stored.name.clone(),
-                            bytes_freed: 0,
-                            files_deleted: 0,
-                            files_skipped: 0,
-                            note: Some(format!(
-                                "Omitido por proceso activo: {}",
-                                blocked.join(", ")
-                            )),
-                        };
-                    }
-                    let age = (*min_age > Duration::ZERO).then_some(*min_age);
-                    let (b, d, s) =
-                        clean_tree_safe(path, false, age, false, extensions.as_deref(), exclusions);
-                    DeepCleanItemResult {
-                        id: id.clone(),
-                        name: stored.name.clone(),
-                        bytes_freed: b,
-                        files_deleted: d,
-                        files_skipped: s,
-                        note: None,
-                    }
-                }
-            })
-            .collect();
+                })
+                .collect();
+            results.extend(other_results);
+        }
 
         let bytes_freed = results.iter().map(|r| r.bytes_freed).sum();
         let files_deleted = results.iter().map(|r| r.files_deleted).sum();
@@ -1316,5 +1367,20 @@ mod tests {
         let session = DeepCleanSession::default();
         assert!(session.clean(&["unknown.id".into()], &[]).is_err());
         assert!(session.clean(&[], &[]).is_err());
+    }
+
+    #[test]
+    fn resolve_workspace_roots_deduplicates_nested_and_trailing_slashes() {
+        let sandbox = make_sandbox("ws_dedup");
+        let child = sandbox.join("subproj");
+        fs::create_dir_all(&child).unwrap();
+        let raw = vec![
+            format!("{}\\", child.display()),
+            sandbox.to_string_lossy().replace('\\', "/"),
+            format!("{}\\", sandbox.display()),
+        ];
+        let resolved = resolve_workspace_roots(&raw);
+        assert_eq!(resolved.len(), 1);
+        let _ = fs::remove_dir_all(sandbox);
     }
 }

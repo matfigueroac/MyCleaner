@@ -1,5 +1,7 @@
+use crate::engine::process_util::{system32_exe, CREATE_NO_WINDOW};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -137,6 +139,29 @@ fn split_command(command: &str) -> Option<(&str, &str)> {
     (!exe.is_empty()).then_some((exe, args.trim_start()))
 }
 
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() && !name.contains(['\\', '/', ' ', '\t']) {
+                if let Some(val) = std::env::var_os(name) {
+                    out.push_str(&val.to_string_lossy());
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('%');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn resolve_program(executable: &str) -> Option<PathBuf> {
     let path = Path::new(executable);
     if path.is_absolute() {
@@ -153,13 +178,45 @@ fn resolve_program(executable: &str) -> Option<PathBuf> {
     } else {
         return None;
     };
+    let sys_exe = system32_exe(&program.to_string_lossy());
+    if sys_exe.is_file() {
+        return Some(sys_exe);
+    }
     let system32 = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
-    [
-        system32.join(&program),
-        system32.join(r"WindowsPowerShell\v1.0").join(program),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    let ps = system32.join(r"WindowsPowerShell\v1.0").join(&program);
+    ps.is_file().then_some(ps)
+}
+
+fn launch_elevated_uninstaller(program: &Path, args: &str, silent: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+
+    let exe: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
+    let params: Vec<u16> = args.encode_utf16().chain([0]).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: exe.as_ptr(),
+        lpParameters: if args.is_empty() {
+            std::ptr::null()
+        } else {
+            params.as_ptr()
+        },
+        nShow: if silent { SW_HIDE } else { SW_SHOWNORMAL },
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            "Se canceló la autorización de Windows para desinstalar.".into()
+        } else {
+            format!("No se pudo abrir el desinstalador con permisos de administrador: {err}")
+        });
+    }
+    Ok(())
 }
 
 pub fn uninstall_app(id: &str, silent: bool) -> Result<String, String> {
@@ -177,17 +234,25 @@ pub fn uninstall_app(id: &str, silent: bool) -> Result<String, String> {
         &app.uninstall_string
     };
 
+    let expanded = expand_env_vars(cmd_str);
     let (executable, args) =
-        split_command(cmd_str).ok_or("El comando del desinstalador no es válido.")?;
+        split_command(&expanded).ok_or("El comando del desinstalador no es válido.")?;
     let program = resolve_program(executable)
         .ok_or("No se encontró el ejecutable de desinstalación registrado.")?;
-    let mut command = Command::new(program);
+    let mut command = Command::new(&program);
+    if silent {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if !args.is_empty() {
         command.raw_arg(args);
     }
-    command
-        .spawn()
-        .map_err(|e| format!("No se pudo abrir el desinstalador: {e}"))?;
+    if let Err(err) = command.spawn() {
+        if err.raw_os_error() == Some(740) {
+            launch_elevated_uninstaller(&program, args, silent)?;
+        } else {
+            return Err(format!("No se pudo abrir el desinstalador: {err}"));
+        }
+    }
 
     Ok(format!("Se abrió el desinstalador de {}.", app.name))
 }
@@ -216,5 +281,14 @@ mod tests {
             Some(expected)
         );
         assert!(split_command(r#""C:\Program Files\broken.exe"#).is_none());
+    }
+
+    #[test]
+    fn expands_env_vars_in_uninstall_strings() {
+        let expanded = expand_env_vars(r"%SystemRoot%\System32\msiexec.exe /X{1234}");
+        assert!(!expanded.contains("%SystemRoot%"));
+        let (exe, args) = split_command(&expanded).unwrap();
+        assert!(exe.to_ascii_lowercase().ends_with(r"\system32\msiexec.exe"));
+        assert_eq!(args, "/X{1234}");
     }
 }

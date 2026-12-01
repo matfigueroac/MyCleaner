@@ -49,6 +49,15 @@ fn clean_file_path(raw: &str) -> Option<String> {
     }
     if let Some(rest) = s.strip_prefix('"') {
         s = rest.split('"').next().unwrap_or("");
+    } else {
+        let lower = s.to_ascii_lowercase();
+        if let Some(end) = [".exe", ".dll"]
+            .iter()
+            .flat_map(|ext| lower.match_indices(ext).map(|(i, _)| i + ext.len()))
+            .find(|&end| s[end..].is_empty() || s[end..].starts_with(char::is_whitespace))
+        {
+            s = &s[..end];
+        }
     }
     let s = s.trim();
     if !Path::new(s).is_absolute()
@@ -255,7 +264,7 @@ fn create_reg_backup(selected: &[(RegistryIssue, RegValue)]) -> Result<String, S
             .value_name
             .as_deref()
             .ok_or("Falta el nombre del valor.")?;
-        if name.contains(['\r', '\n']) || issue.key_path.contains(['\r', '\n']) {
+        if name.contains(['\r', '\n']) || issue.key_path.contains(['\r', '\n', ']']) {
             return Err("No se puede representar esta entrada en una copia .reg.".into());
         }
         let hive = hive_reg_prefix(&issue.hive);
@@ -282,13 +291,23 @@ fn create_reg_backup(selected: &[(RegistryIssue, RegValue)]) -> Result<String, S
 
 pub fn fix_registry_issues(issue_ids: &[String]) -> Result<RegistryFixReport, String> {
     let mut selected = Vec::new();
+    let mut pre_failed = 0usize;
+    let mut saw_permission_denied = false;
     for issue in scan_registry_issues()
         .into_iter()
         .filter(|i| issue_ids.contains(&i.id))
     {
-        let key = RegKey::predef(hive_from_str(&issue.hive))
-            .open_subkey_with_flags(&issue.key_path, KEY_QUERY_VALUE)
-            .map_err(|e| e.to_string())?;
+        let key = match RegKey::predef(hive_from_str(&issue.hive))
+            .open_subkey_with_flags(&issue.key_path, KEY_QUERY_VALUE | KEY_SET_VALUE)
+        {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                pre_failed += 1;
+                saw_permission_denied = true;
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let name = issue
             .value_name
             .as_deref()
@@ -303,6 +322,12 @@ pub fn fix_registry_issues(issue_ids: &[String]) -> Result<RegistryFixReport, St
         selected.push((issue, raw));
     }
     if selected.is_empty() {
+        if saw_permission_denied {
+            return Err(
+                "Se necesitan permisos de administrador para reparar estas claves del registro."
+                    .into(),
+            );
+        }
         return Err("Los problemas seleccionados ya no están presentes.".into());
     }
 
@@ -327,7 +352,7 @@ pub fn fix_registry_issues(issue_ids: &[String]) -> Result<RegistryFixReport, St
     Ok(RegistryFixReport {
         backup_path,
         fixed_count,
-        failed_count: selected.len() - fixed_count,
+        failed_count: pre_failed + (selected.len() - fixed_count),
     })
 }
 
@@ -353,6 +378,10 @@ mod tests {
         assert_eq!(
             clean_file_path(r"C:\Apps\One, Two"),
             Some(r"C:\Apps\One, Two".into())
+        );
+        assert_eq!(
+            clean_file_path(r"C:\Apps\One\app.exe /silent --flag"),
+            Some(r"C:\Apps\One\app.exe".into())
         );
     }
 }

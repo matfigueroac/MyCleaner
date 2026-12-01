@@ -100,7 +100,11 @@ async fn system_info() -> ApiResult<SystemInfoResp> {
 }
 
 async fn get_state(State(state): State<AppState>) -> ApiResult<crate::state::PersistentState> {
-    Ok(Json(state.try_snapshot().map_err(internal)?))
+    let snap = tokio::task::spawn_blocking(move || state.try_snapshot())
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(snap))
 }
 
 #[derive(Deserialize)]
@@ -112,14 +116,16 @@ async fn set_theme(
     State(state): State<AppState>,
     Json(req): Json<ThemeReq>,
 ) -> ApiResult<serde_json::Value> {
-    let t = req.theme.as_str();
-    if !matches!(t, "light" | "dark") {
+    if !matches!(req.theme.as_str(), "light" | "dark") {
         return Err(err_resp(StatusCode::BAD_REQUEST, "Tema desconocido."));
     }
-    state
-        .try_update(|s| s.theme = t.to_string())
+    let t = req.theme;
+    let out = t.clone();
+    tokio::task::spawn_blocking(move || state.try_update(|s| s.theme = t))
+        .await
+        .map_err(internal)?
         .map_err(internal)?;
-    Ok(Json(serde_json::json!({ "ok": true, "theme": t })))
+    Ok(Json(serde_json::json!({ "ok": true, "theme": out })))
 }
 
 #[derive(Deserialize)]
@@ -137,12 +143,12 @@ async fn set_exclusions(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    state
-        .try_update(|s| s.exclusions = cleaned.clone())
+    let out = cleaned.clone();
+    tokio::task::spawn_blocking(move || state.try_update(|s| s.exclusions = cleaned))
+        .await
+        .map_err(internal)?
         .map_err(internal)?;
-    Ok(Json(
-        serde_json::json!({ "ok": true, "exclusions": cleaned }),
-    ))
+    Ok(Json(serde_json::json!({ "ok": true, "exclusions": out })))
 }
 
 #[derive(Deserialize)]
@@ -160,11 +166,13 @@ async fn set_workspaces(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    state
-        .try_update(|s| s.workspace_roots = cleaned.clone())
+    let out = cleaned.clone();
+    tokio::task::spawn_blocking(move || state.try_update(|s| s.workspace_roots = cleaned))
+        .await
+        .map_err(internal)?
         .map_err(internal)?;
     Ok(Json(
-        serde_json::json!({ "ok": true, "workspace_roots": cleaned }),
+        serde_json::json!({ "ok": true, "workspace_roots": out }),
     ))
 }
 
@@ -177,11 +185,13 @@ async fn set_auto_update(
     State(state): State<AppState>,
     Json(req): Json<AutoUpdateReq>,
 ) -> ApiResult<serde_json::Value> {
-    state
-        .try_update(|s| s.auto_check_updates = req.enabled)
+    let enabled = req.enabled;
+    tokio::task::spawn_blocking(move || state.try_update(|s| s.auto_check_updates = enabled))
+        .await
+        .map_err(internal)?
         .map_err(internal)?;
     Ok(Json(
-        serde_json::json!({ "ok": true, "auto_check_updates": req.enabled }),
+        serde_json::json!({ "ok": true, "auto_check_updates": enabled }),
     ))
 }
 
@@ -232,29 +242,35 @@ async fn app_update_open_release(Json(req): Json<OpenReleaseReq>) -> ApiResult<s
 async fn health_check_scan(
     State(state): State<AppState>,
 ) -> ApiResult<health_check::HealthCheckSummary> {
-    let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
-    let res = tokio::task::spawn_blocking(move || health_check::scan_health_check(&exclusions))
-        .await
-        .map_err(internal)?;
-    state.record_scan().map_err(internal)?;
+    let res = tokio::task::spawn_blocking(move || {
+        let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
+        let res = health_check::scan_health_check(&exclusions);
+        state.record_scan().map_err(internal)?;
+        Ok::<_, ApiError>(res)
+    })
+    .await
+    .map_err(internal)??;
     Ok(Json(res))
 }
 
 async fn health_check_fix(
     State(state): State<AppState>,
 ) -> ApiResult<health_check::HealthCheckFixReport> {
-    let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
-    let res = tokio::task::spawn_blocking(move || health_check::fix_health_check(&exclusions))
-        .await
-        .map_err(internal)?;
-    state
-        .record_clean(
-            "health-check",
-            res.bytes_freed,
-            res.files_deleted,
-            res.elapsed_ms,
-        )
-        .map_err(history_error)?;
+    let res = tokio::task::spawn_blocking(move || {
+        let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
+        let res = health_check::fix_health_check(&exclusions);
+        state
+            .record_clean(
+                "health-check",
+                res.bytes_freed,
+                res.files_deleted,
+                res.elapsed_ms,
+            )
+            .map_err(history_error)?;
+        Ok::<_, ApiError>(res)
+    })
+    .await
+    .map_err(internal)??;
     Ok(Json(res))
 }
 
@@ -274,12 +290,14 @@ async fn cleaner_analyze(
     State(state): State<AppState>,
     Json(req): Json<RuleIdsReq>,
 ) -> ApiResult<cleaner::AnalyzeReport> {
-    let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
-    let res =
-        tokio::task::spawn_blocking(move || cleaner::analyze_rules(req.rule_ids, &exclusions))
-            .await
-            .map_err(internal)?;
-    state.record_scan().map_err(internal)?;
+    let res = tokio::task::spawn_blocking(move || {
+        let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
+        let res = cleaner::analyze_rules(req.rule_ids, &exclusions);
+        state.record_scan().map_err(internal)?;
+        Ok::<_, ApiError>(res)
+    })
+    .await
+    .map_err(internal)??;
     Ok(Json(res))
 }
 
@@ -287,19 +305,22 @@ async fn cleaner_clean(
     State(state): State<AppState>,
     Json(req): Json<RuleIdsReq>,
 ) -> ApiResult<cleaner::CleanReport> {
-    let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
     let ids = req.rule_ids.unwrap_or_else(cleaner::default_rule_ids);
-    let res = tokio::task::spawn_blocking(move || cleaner::clean_rules(ids, &exclusions))
-        .await
-        .map_err(internal)?;
-    state
-        .record_clean(
-            "custom-clean",
-            res.bytes_freed,
-            res.files_deleted,
-            res.elapsed_ms,
-        )
-        .map_err(history_error)?;
+    let res = tokio::task::spawn_blocking(move || {
+        let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
+        let res = cleaner::clean_rules(ids, &exclusions);
+        state
+            .record_clean(
+                "custom-clean",
+                res.bytes_freed,
+                res.files_deleted,
+                res.elapsed_ms,
+            )
+            .map_err(history_error)?;
+        Ok::<_, ApiError>(res)
+    })
+    .await
+    .map_err(internal)??;
     Ok(Json(res))
 }
 
@@ -319,18 +340,17 @@ async fn deep_clean_scan(
     State(state): State<AppState>,
     Extension(deep_selection): Extension<DeepSelection>,
 ) -> ApiResult<deep_clean::DeepCleanReport> {
-    let snap = state.try_snapshot().map_err(internal)?;
-    let exclusions = snap.exclusions;
-    let workspace_roots = snap.workspace_roots;
     let mut previous = deep_selection.lock_owned().await;
     let report = tokio::task::spawn_blocking(move || {
-        let (report, session) = deep_clean::scan_deep_clean(&exclusions, &workspace_roots);
+        let snap = state.try_snapshot().map_err(internal)?;
+        let (report, session) =
+            deep_clean::scan_deep_clean(&snap.exclusions, &snap.workspace_roots);
         *previous = session;
-        report
+        state.record_scan().map_err(internal)?;
+        Ok::<_, ApiError>(report)
     })
     .await
-    .map_err(internal)?;
-    state.record_scan().map_err(internal)?;
+    .map_err(internal)??;
     Ok(Json(report))
 }
 
@@ -344,24 +364,25 @@ async fn deep_clean_run(
     Extension(deep_selection): Extension<DeepSelection>,
     Json(req): Json<DeepCleanReq>,
 ) -> ApiResult<deep_clean::DeepCleanResult> {
-    let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
     let mut scan = deep_selection.lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let report = scan.clean(&req.item_ids, &exclusions)?;
+        let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
+        let report = scan
+            .clean(&req.item_ids, &exclusions)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
         *scan = deep_clean::DeepCleanSession::default();
-        Ok::<_, String>(report)
+        state
+            .record_clean(
+                "deep-clean",
+                report.bytes_freed,
+                report.files_deleted,
+                report.elapsed_ms,
+            )
+            .map_err(history_error)?;
+        Ok::<_, ApiError>(report)
     })
     .await
-    .map_err(internal)?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    state
-        .record_clean(
-            "deep-clean",
-            res.bytes_freed,
-            res.files_deleted,
-            res.elapsed_ms,
-        )
-        .map_err(history_error)?;
+    .map_err(internal)??;
     Ok(Json(res))
 }
 
@@ -452,10 +473,12 @@ async fn startup_delete(Json(req): Json<IdReq>) -> ApiResult<serde_json::Value> 
 }
 
 async fn updater_scan(State(state): State<AppState>) -> ApiResult<updater::UpdateScanReport> {
-    let ignored = state.try_snapshot().map_err(internal)?.ignored_updates;
-    let res = tokio::task::spawn_blocking(move || updater::scan_updates(&ignored))
-        .await
-        .map_err(internal)?;
+    let res = tokio::task::spawn_blocking(move || {
+        let ignored = state.try_snapshot().map_err(internal)?.ignored_updates;
+        Ok::<_, ApiError>(updater::scan_updates(&ignored))
+    })
+    .await
+    .map_err(internal)??;
     Ok(Json(res))
 }
 
@@ -503,13 +526,16 @@ async fn updater_ignore(
     State(state): State<AppState>,
     Json(req): Json<IdReq>,
 ) -> ApiResult<serde_json::Value> {
-    state
-        .try_update(|s| {
+    tokio::task::spawn_blocking(move || {
+        state.try_update(|s| {
             if !s.ignored_updates.contains(&req.id) {
-                s.ignored_updates.push(req.id.clone());
+                s.ignored_updates.push(req.id);
             }
         })
-        .map_err(internal)?;
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -517,11 +543,14 @@ async fn updater_unignore(
     State(state): State<AppState>,
     Json(req): Json<IdReq>,
 ) -> ApiResult<serde_json::Value> {
-    state
-        .try_update(|s| {
+    tokio::task::spawn_blocking(move || {
+        state.try_update(|s| {
             s.ignored_updates.retain(|x| x != &req.id);
         })
-        .map_err(internal)?;
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -630,26 +659,27 @@ async fn disk_delete_files(
     Json(req): Json<DeleteFilesReq>,
 ) -> ApiResult<disk_analyzer::DeleteFilesReport> {
     let recycle = req.use_recycle_bin.unwrap_or(true);
-    let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
     let mut scan = selection.lock_owned().await;
     let res = tokio::task::spawn_blocking(move || {
-        let report = scan.delete(&req.paths, recycle, &exclusions)?;
+        let exclusions = state.try_snapshot().map_err(internal)?.exclusions;
+        let report = scan
+            .delete(&req.paths, recycle, &exclusions)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
         *scan = DiskSelection::default();
-        Ok::<_, String>(report)
+        if !recycle && report.deleted_count > 0 {
+            state
+                .record_clean(
+                    "disk-analyzer",
+                    report.bytes_freed,
+                    report.deleted_count as u64,
+                    0,
+                )
+                .map_err(history_error)?;
+        }
+        Ok::<_, ApiError>(report)
     })
     .await
-    .map_err(internal)?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    if !recycle && res.deleted_count > 0 {
-        state
-            .record_clean(
-                "disk-analyzer",
-                res.bytes_freed,
-                res.deleted_count as u64,
-                0,
-            )
-            .map_err(history_error)?;
-    }
+    .map_err(internal)??;
     Ok(Json(res))
 }
 

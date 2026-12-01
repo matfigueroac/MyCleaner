@@ -1,6 +1,6 @@
 [package]
 name = "mycleaner"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["Matías Figueroa <mat.figueroac@gmail.com>"]
 description = "Limpieza y mantenimiento local para Windows sin telemetría ni anuncios"

@@ -3,6 +3,7 @@ pub mod deep_clean;
 pub mod disk_analyzer;
 pub mod health_check;
 pub mod performance;
+mod process_util;
 pub mod registry;
 pub mod scheduler;
 pub mod self_update;

@@ -128,22 +128,24 @@ pub fn is_safe_path(path: &Path) -> bool {
     {
         return false;
     }
-    let norm = normalize(path);
+    let norm = normalize_existing(path);
     if norm.len() <= 2 {
         return false;
     }
 
     let forbidden_exact = [
         "/windows",
-        "/windows/system32",
-        "/windows/syswow64",
-        "/windows/winsxs",
         "/program files",
         "/program files (x86)",
         "/users",
         "/programdata",
     ];
-    if forbidden_exact.contains(&&norm[2..]) {
+    let rel = &norm[2..];
+    if forbidden_exact.contains(&rel) {
+        return false;
+    }
+    let forbidden_subtrees = ["/windows/system32", "/windows/syswow64", "/windows/winsxs"];
+    if forbidden_subtrees.iter().any(|dir| within(rel, dir)) {
         return false;
     }
     static PERSONAL: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -157,15 +159,42 @@ pub fn is_safe_path(path: &Path) -> bool {
         ]
         .into_iter()
         .flatten()
-        .map(|p| normalize(&p))
+        .map(|p| normalize_existing(&p))
         .collect()
     });
     static HOME_DIR: LazyLock<Option<String>> =
-        LazyLock::new(|| dirs::home_dir().map(|p| normalize(&p)));
+        LazyLock::new(|| dirs::home_dir().map(|p| normalize_existing(&p)));
     !HOME_DIR.as_ref().is_some_and(|home| within(home, &norm))
         && !PERSONAL
             .iter()
             .any(|p| within(&norm, p) || within(p, &norm))
+}
+
+fn strip_win32_component_suffixes(raw: &str) -> String {
+    let mut parts: Vec<&str> = raw.split('/').collect();
+    // Preserve drive prefix / UNC prefix; trim trailing Win32 spaces/dots from path segments.
+    let start_idx = if raw.starts_with("//") {
+        4
+    } else if raw.get(1..2) == Some(":") {
+        1
+    } else {
+        0
+    };
+    for part in parts.iter_mut().skip(start_idx) {
+        if !part.is_empty() && *part != "." && *part != ".." {
+            *part = part.trim_end_matches([' ', '.']);
+        }
+    }
+    parts.join("/")
+}
+
+pub(crate) fn normalize_existing(path: &Path) -> String {
+    if path.is_absolute() {
+        let expanded = expand_short_path_best_effort(path);
+        normalize(&expanded)
+    } else {
+        normalize(path)
+    }
 }
 
 fn normalize(path: &Path) -> String {
@@ -174,16 +203,20 @@ fn normalize(path: &Path) -> String {
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_lowercase();
-    if let Some(unc) = normalized.strip_prefix("//?/unc/") {
-        return format!("//{unc}");
-    }
-    normalized
-        .strip_prefix("//?/")
-        .map(str::to_owned)
-        .unwrap_or(normalized)
+    let unprefixed = if let Some(unc) = normalized.strip_prefix("//?/unc/") {
+        format!("//{unc}")
+    } else {
+        normalized
+            .strip_prefix("//?/")
+            .map(str::to_owned)
+            .unwrap_or(normalized)
+    };
+    strip_win32_component_suffixes(&unprefixed)
+        .trim_end_matches('/')
+        .to_owned()
 }
 
-fn within(path: &str, dir: &str) -> bool {
+pub(crate) fn within(path: &str, dir: &str) -> bool {
     path == dir
         || path
             .strip_prefix(dir)
@@ -194,13 +227,18 @@ pub(crate) fn is_excluded(path: &Path, exclusions: &[String]) -> bool {
     if exclusions.is_empty() {
         return false;
     }
-    let path = normalize(path);
+    let path = normalize_existing(path);
     exclusions
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .any(|pattern| {
-            let pattern = normalize(Path::new(pattern));
+            let pattern_path = Path::new(pattern);
+            let pattern = if pattern_path.is_absolute() {
+                normalize_existing(pattern_path)
+            } else {
+                normalize(pattern_path)
+            };
             within(&path, &pattern)
                 || glob_match(&pattern, &path)
                 || if pattern.contains('/') {
@@ -975,8 +1013,13 @@ pub(crate) fn plain_path(path: &Path) -> bool {
         .all(|ancestor| fs::symlink_metadata(ancestor).is_ok_and(|meta| is_plain(&meta)))
 }
 
-pub(crate) fn remove_empty_subdirs(root: &Path, remove_root: bool) {
-    if !is_safe_path(root) || !plain_path(root) || !root.is_dir() {
+pub(crate) fn remove_empty_subdirs(
+    root: &Path,
+    remove_root: bool,
+    exclusions: &[String],
+    skip_git: bool,
+) {
+    if !is_safe_path(root) || !plain_path(root) || !root.is_dir() || is_excluded(root, exclusions) {
         return;
     }
     let mut dirs: Vec<PathBuf> = WalkDir::new(root)
@@ -984,18 +1027,33 @@ pub(crate) fn remove_empty_subdirs(root: &Path, remove_root: bool) {
         .follow_root_links(false)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.file_type().is_dir() || e.metadata().is_ok_and(|m| is_plain(&m)))
+        .filter_entry(|e| {
+            if skip_git && e.file_name().to_string_lossy().eq_ignore_ascii_case(".git") {
+                return false;
+            }
+            if is_excluded(e.path(), exclusions) {
+                return false;
+            }
+            !e.file_type().is_dir() || e.metadata().is_ok_and(|m| is_plain(&m))
+        })
         .flatten()
         .filter(|e| e.file_type().is_dir())
         .map(|e| e.into_path())
         .collect();
     dirs.sort_by_key(|a| std::cmp::Reverse(a.as_os_str().len()));
     for dir in dirs {
-        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && is_plain(&m)) {
+        if !is_excluded(&dir, exclusions)
+            && plain_path(&dir)
+            && fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && is_plain(&m))
+        {
             let _ = fs::remove_dir(&dir);
         }
     }
-    if remove_root && fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && is_plain(&m)) {
+    if remove_root
+        && !is_excluded(root, exclusions)
+        && plain_path(root)
+        && fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && is_plain(&m))
+    {
         let _ = fs::remove_dir(root);
     }
 }
@@ -1027,7 +1085,7 @@ fn expand_profile_dirs(root: &Path, is_firefox: bool) -> Vec<PathBuf> {
 
 const MIN_TEMP_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-fn old_enough(meta: &Metadata, min_age: Option<Duration>) -> bool {
+pub(crate) fn old_enough(meta: &Metadata, min_age: Option<Duration>) -> bool {
     min_age.is_none_or(|min| {
         meta.modified()
             .ok()
@@ -1156,7 +1214,7 @@ fn visit_target_files(
 
 // Verify the resolved name and delete through the same exclusively opened handle.
 // A moved directory or a replaced junction cannot redirect the later deletion.
-fn expand_short_path(path: &Path) -> PathBuf {
+fn try_expand_short_path(path: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut buf = vec![0u16; 512];
@@ -1167,11 +1225,35 @@ fn expand_short_path(path: &Path) -> PathBuf {
         len =
             unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     }
-    if len > 0 && len < buf.len() {
-        PathBuf::from(OsString::from_wide(&buf[..len]))
-    } else {
-        path.to_path_buf()
+    (len > 0 && len < buf.len()).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+fn expand_short_path(path: &Path) -> PathBuf {
+    try_expand_short_path(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+fn expand_short_path_best_effort(path: &Path) -> PathBuf {
+    if let Some(long) = try_expand_short_path(path) {
+        return long;
     }
+    if !path.to_string_lossy().contains('~') {
+        return path.to_path_buf();
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Some(mut resolved) = try_expand_short_path(parent) {
+            for seg in suffix.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 fn resolved_matches_expected(resolved: &Path, expected_path: &Path) -> bool {
@@ -1207,12 +1289,16 @@ fn resolved_matches_expected(resolved: &Path, expected_path: &Path) -> bool {
 }
 
 pub(crate) fn remove_candidate(path: &Path, min_age: Option<Duration>) -> Option<u64> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
     if !is_safe_path(path) {
         return None;
     }
+    delete_file_by_handle(path, min_age)
+}
+
+pub(crate) fn delete_file_by_handle(path: &Path, min_age: Option<Duration>) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
     let file = OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(0)
@@ -1500,41 +1586,42 @@ pub fn clean_rules(rule_ids: Vec<String>, exclusions: &[String]) -> CleanReport 
                         note = bin.note;
                     }
                     CleanTarget::DnsFlush => {
-                        let ok = run_windows_utility("ipconfig.exe", &["/flushdns"]);
-                        note = Some(if ok {
-                            "Se vació la caché DNS.".to_string()
-                        } else {
-                            "Windows no pudo vaciar la caché DNS.".to_string()
-                        });
+                        if active.is_empty() {
+                            let ok = run_windows_utility("ipconfig.exe", &["/flushdns"]);
+                            note = Some(if ok {
+                                "Se vació la caché DNS.".to_string()
+                            } else {
+                                "Windows no pudo vaciar la caché DNS.".to_string()
+                            });
+                        }
                     }
                     _ => {
+                        if !active.is_empty() {
+                            continue;
+                        }
                         visit_target_files(target, exclusions, &mut |path, _, min_age| {
-                            if active.is_empty() {
-                                if let Some(size) = remove_candidate(path, min_age) {
-                                    bytes_freed += size;
-                                    files_deleted += 1;
-                                    return;
-                                }
+                            if let Some(size) = remove_candidate(path, min_age) {
+                                bytes_freed += size;
+                                files_deleted += 1;
+                            } else {
+                                files_skipped += 1;
                             }
-                            files_skipped += 1;
                         });
-                        if active.is_empty() {
-                            match target {
-                                CleanTarget::DirContents {
-                                    path,
-                                    recursive: true,
-                                    ..
-                                }
-                                | CleanTarget::OldTempFiles(path)
-                                | CleanTarget::AgedDirContents {
-                                    path,
-                                    recursive: true,
-                                    ..
-                                } => {
-                                    remove_empty_subdirs(path, false);
-                                }
-                                _ => {}
+                        match target {
+                            CleanTarget::DirContents {
+                                path,
+                                recursive: true,
+                                ..
                             }
+                            | CleanTarget::OldTempFiles(path)
+                            | CleanTarget::AgedDirContents {
+                                path,
+                                recursive: true,
+                                ..
+                            } => {
+                                remove_empty_subdirs(path, false, exclusions, false);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1748,5 +1835,35 @@ mod tests {
             Path::new(r"\\?\C:\Users\Alice\Private\file.tmp"),
             Path::new(r"C:\Users\Alice\Temp\file.tmp"),
         ));
+    }
+
+    #[test]
+    fn is_safe_path_blocks_system_subtrees_and_trailing_dots() {
+        assert!(!is_safe_path(Path::new(r"C:\Windows\System32\drivers")));
+        assert!(!is_safe_path(Path::new(r"C:\Windows\SysWOW64\config")));
+        assert!(!is_safe_path(Path::new(r"C:\Windows\WinSxS\Manifests")));
+        assert!(!is_safe_path(Path::new(r"C:\Windows. ")));
+        assert!(!is_safe_path(Path::new(r"C:\Program Files. ")));
+        assert!(is_safe_path(Path::new(r"C:\Windows\Temp")));
+    }
+
+    #[test]
+    fn remove_empty_subdirs_respects_exclusions_and_skip_git() {
+        let sandbox = make_temp_dir("empty_subdirs");
+        let excluded_dir = sandbox.join("keep_empty");
+        let removable_dir = sandbox.join("drop_empty");
+        let git_branches = sandbox.join(".git").join("branches");
+        fs::create_dir_all(&excluded_dir).unwrap();
+        fs::create_dir_all(&removable_dir).unwrap();
+        fs::create_dir_all(&git_branches).unwrap();
+
+        let exclusions = vec![excluded_dir.to_string_lossy().into_owned()];
+        remove_empty_subdirs(&sandbox, false, &exclusions, true);
+
+        assert!(excluded_dir.exists());
+        assert!(git_branches.exists());
+        assert!(!removable_dir.exists());
+
+        fs::remove_dir_all(sandbox).unwrap();
     }
 }

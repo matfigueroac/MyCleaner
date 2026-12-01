@@ -4,14 +4,17 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+use std::os::windows::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawHandle,
+};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use sysinfo::Disks;
 use walkdir::WalkDir;
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,25 +106,50 @@ pub fn list_drives() -> Vec<DriveInfo> {
         .collect()
 }
 
-fn classify_extension(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_lowercase())
-        .unwrap_or_default();
+fn matches_any_ext(ext: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| ext.eq_ignore_ascii_case(c))
+}
 
-    match ext.as_str() {
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => "Video",
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "heic" | "raw" | "ico" => "Image",
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" => "Audio",
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" => {
-            "Document"
-        }
-        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "iso" | "cab" => "Archive",
-        "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "c" | "cpp" | "h" | "cs" | "java" | "go"
-        | "json" | "toml" | "yaml" | "yml" | "html" | "css" => "Code",
-        "exe" | "msi" | "dll" | "sys" | "bat" | "cmd" | "ps1" => "Executable",
-        _ => "Other",
+fn classify_extension(path: &Path) -> &'static str {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "Other";
+    };
+
+    if matches_any_ext(
+        ext,
+        &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v"],
+    ) {
+        "Video"
+    } else if matches_any_ext(
+        ext,
+        &[
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "raw", "ico",
+        ],
+    ) {
+        "Image"
+    } else if matches_any_ext(ext, &["mp3", "wav", "flac", "aac", "ogg", "m4a", "wma"]) {
+        "Audio"
+    } else if matches_any_ext(
+        ext,
+        &[
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv",
+        ],
+    ) {
+        "Document"
+    } else if matches_any_ext(ext, &["zip", "rar", "7z", "tar", "gz", "xz", "iso", "cab"]) {
+        "Archive"
+    } else if matches_any_ext(
+        ext,
+        &[
+            "rs", "py", "js", "ts", "jsx", "tsx", "c", "cpp", "h", "cs", "java", "go", "json",
+            "toml", "yaml", "yml", "html", "css",
+        ],
+    ) {
+        "Code"
+    } else if matches_any_ext(ext, &["exe", "msi", "dll", "sys", "bat", "cmd", "ps1"]) {
+        "Executable"
+    } else {
+        "Other"
     }
 }
 
@@ -150,16 +178,27 @@ fn scan_directory(root: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn visit_entry(entry: &walkdir::DirEntry, ignore_hidden: bool) -> bool {
-    let Ok(metadata) = entry.metadata() else {
-        return false;
-    };
+fn metadata_allowed(
+    entry: &walkdir::DirEntry,
+    metadata: &fs::Metadata,
+    ignore_hidden: bool,
+) -> bool {
     let attrs = metadata.file_attributes();
     attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE) == 0
         && (entry.depth() == 0
             || !ignore_hidden
             || (attrs & FILE_ATTRIBUTE_HIDDEN == 0
                 && !entry.file_name().to_string_lossy().starts_with('.')))
+}
+
+fn visit_dir_entry(entry: &walkdir::DirEntry, ignore_hidden: bool) -> bool {
+    if !entry.file_type().is_dir() {
+        return true;
+    }
+    let Ok(metadata) = entry.metadata() else {
+        return false;
+    };
+    metadata_allowed(entry, &metadata, ignore_hidden)
 }
 
 pub fn analyze_path(root: &str, max_depth: Option<usize>) -> Result<DiskAnalyzeReport, String> {
@@ -179,16 +218,19 @@ pub fn analyze_path(root: &str, max_depth: Option<usize>) -> Result<DiskAnalyzeR
 
     for entry in walker
         .into_iter()
-        .filter_entry(|e| visit_entry(e, false))
+        .filter_entry(|e| visit_dir_entry(e, false))
         .filter_map(Result::ok)
     {
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path();
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
+        if !metadata_allowed(&entry, &metadata, false) {
+            continue;
+        }
+        let path = entry.path();
         let size = metadata.len();
         let cat = classify_extension(path);
 
@@ -297,8 +339,25 @@ fn partial_blake3(path: &Path, size: u64) -> Option<[u8; 32]> {
     Some(*hasher.finalize().as_bytes())
 }
 
-fn full_blake3(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
+fn full_blake3(path: &Path, expected_size: u64) -> Option<String> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || meta.len() != expected_size
+    {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return None;
+    }
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
@@ -325,7 +384,7 @@ pub fn find_duplicates(
     for entry in WalkDir::new(&root_path)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| visit_entry(e, ignore_hidden))
+        .filter_entry(|e| visit_dir_entry(e, ignore_hidden))
         .filter_map(|e| e.ok())
     {
         if !entry.file_type().is_file() {
@@ -334,6 +393,9 @@ pub fn find_duplicates(
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
+        if !metadata_allowed(&entry, &metadata, ignore_hidden) {
+            continue;
+        }
         let size = metadata.len();
         if size < min_size_bytes {
             continue;
@@ -370,7 +432,7 @@ pub fn find_duplicates(
     // Stage 3: Parallel full BLAKE3 hash
     let full_results: Vec<(u64, String, PathBuf)> = full_candidates
         .into_par_iter()
-        .filter_map(|(size, path)| full_blake3(&path).map(|h| (size, h, path)))
+        .filter_map(|(size, path)| full_blake3(&path, size).map(|h| (size, h, path)))
         .collect();
 
     let mut full_buckets: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
@@ -414,17 +476,23 @@ pub fn delete_files(paths: &[String], use_recycle_bin: bool) -> DeleteFilesRepor
     let mut failed_count = 0usize;
     let mut bytes_freed = 0u64;
     let mut bytes_recycled = 0u64;
-    let protected: Vec<_> = [
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-    ]
-    .iter()
-    .filter_map(std::env::var_os)
-    .filter_map(|p| fs::canonicalize(p).ok())
-    .map(|p| p.to_string_lossy().to_lowercase())
-    .collect();
+    let mut protected_roots: Vec<PathBuf> = Vec::new();
+    let win_dir = crate::engine::cleaner::windows_dir();
+    if win_dir.is_absolute() {
+        protected_roots.push(win_dir);
+    } else if let Some(sr) = std::env::var_os("SystemRoot") {
+        protected_roots.push(PathBuf::from(sr));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Some(val) = std::env::var_os(var) {
+            protected_roots.push(PathBuf::from(val));
+        }
+    }
+    let protected: Vec<String> = protected_roots
+        .into_iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .collect();
 
     for raw in paths {
         let p = Path::new(raw);
@@ -433,7 +501,15 @@ pub fn delete_files(paths: &[String], use_recycle_bin: bool) -> DeleteFilesRepor
         let alternate_stream = p.components().any(
             |c| matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().contains(':')),
         );
-        if !local_file || alternate_stream || !regular_location(p) || !p.is_file() {
+        if !local_file || alternate_stream || !regular_location(p) {
+            failed_count += 1;
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            failed_count += 1;
+            continue;
+        };
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             failed_count += 1;
             continue;
         }
@@ -447,24 +523,22 @@ pub fn delete_files(paths: &[String], use_recycle_bin: bool) -> DeleteFilesRepor
             failed_count += 1;
             continue;
         }
-        let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        let res = if use_recycle_bin {
-            trash::delete(p).map_err(|e| e.to_string())
-        } else {
-            fs::remove_file(p).map_err(|e| e.to_string())
-        };
-        match res {
-            Ok(_) => {
-                deleted_count += 1;
-                if use_recycle_bin {
+        if use_recycle_bin {
+            let size = meta.len();
+            match trash::delete(p) {
+                Ok(_) => {
+                    deleted_count += 1;
                     bytes_recycled += size;
-                } else {
-                    bytes_freed += size;
+                }
+                Err(_) => {
+                    failed_count += 1;
                 }
             }
-            Err(_) => {
-                failed_count += 1;
-            }
+        } else if let Some(size) = crate::engine::cleaner::delete_file_by_handle(p, None) {
+            deleted_count += 1;
+            bytes_freed += size;
+        } else {
+            failed_count += 1;
         }
     }
 

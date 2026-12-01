@@ -21,7 +21,7 @@ use winreg::{RegKey, RegValue, HKEY};
 
 const APPROVED_FOLDER: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
-static STARTUP_CHANGES: Mutex<()> = Mutex::new(());
+pub(crate) static STARTUP_CHANGES: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartupItem {
@@ -172,9 +172,10 @@ fn approval_enabled(value: &RegValue) -> Option<bool> {
 
 fn requires_admin(hive: &str, path: &str) -> bool {
     hive == "HKLM"
-        && RegKey::predef(HKEY_LOCAL_MACHINE)
-            .open_subkey_with_flags(path, KEY_SET_VALUE)
-            .is_err()
+        && matches!(
+            RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(path, KEY_SET_VALUE),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied
+        )
 }
 
 fn collect_startup_entries(resolve_shortcuts: bool) -> Vec<(StartupItem, StartupLocation)> {
@@ -230,7 +231,7 @@ fn collect_startup_entries(resolve_shortcuts: bool) -> Vec<(StartupItem, Startup
         let approved = approved_opt
             .map(|ak| read_approved_map(hkey, ak))
             .unwrap_or_default();
-        let requires_admin = approved_opt.is_some_and(|path| requires_admin(hive_name, path));
+        let requires_admin = requires_admin(hive_name, approved_opt.unwrap_or(subkey));
 
         if let Ok(key) = root.open_subkey_with_flags(subkey, KEY_READ) {
             for (name, val) in key.enum_values().flatten() {
@@ -386,7 +387,8 @@ fn approval_bytes(enable: bool) -> [u8; 12] {
     bytes[0] = if enable { 0x02 } else { 0x03 };
     if !enable {
         // StartupApproved stores the disable time as a Windows FILETIME.
-        let ticks = (chrono::Utc::now().timestamp_micros() as u64 + 11_644_473_600_000_000) * 10;
+        let micros = chrono::Utc::now().timestamp_micros().max(0) as u64;
+        let ticks = (micros + 11_644_473_600_000_000) * 10;
         bytes[4..].copy_from_slice(&ticks.to_le_bytes());
     }
     bytes
@@ -396,6 +398,10 @@ pub fn toggle_startup_item(id: &str, enable: bool) -> Result<(), String> {
     let _guard = STARTUP_CHANGES
         .lock()
         .map_err(|_| "No se pudo bloquear el cambio de inicio.")?;
+    toggle_startup_item_unlocked(id, enable)
+}
+
+pub(crate) fn toggle_startup_item_unlocked(id: &str, enable: bool) -> Result<(), String> {
     let (item, loc) = collect_startup_entries(false)
         .into_iter()
         .find(|(item, _)| item.id == id)
@@ -504,16 +510,29 @@ fn quote_windows_argument(argument: &str) -> String {
 }
 
 fn request_administrator_approval(subkey: &str, name: &str, enable: bool) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    let key = quote_windows_argument(&format!(r"HKLM\{subkey}"));
+    let value = quote_windows_argument(name);
+    let binary: String = approval_bytes(enable)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    run_elevated_reg(&format!(
+        "add {key} /v {value} /t REG_BINARY /d {binary} /f /reg:64"
+    ))
+}
+
+fn run_elevated_reg(args: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
         SHELLEXECUTEINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    const ELEVATED_TIMEOUT_MS: u32 = 60_000;
     let mut system_dir = [0; 260];
     let len =
         unsafe { GetSystemDirectoryW(system_dir.as_mut_ptr(), system_dir.len() as u32) } as usize;
@@ -523,17 +542,8 @@ fn request_administrator_approval(subkey: &str, name: &str, enable: bool) -> Res
     let exe = PathBuf::from(std::ffi::OsString::from_wide(&system_dir[..len])).join("reg.exe");
     let exe: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
     let verb: Vec<_> = "runas".encode_utf16().chain([0]).collect();
-    let key = quote_windows_argument(&format!(r"HKLM\{subkey}"));
-    let value = quote_windows_argument(name);
-    let binary: String = approval_bytes(enable)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     // Run the Windows utility directly, without elevating the per-user app or invoking a shell.
-    let params: Vec<_> = format!("add {key} /v {value} /t REG_BINARY /d {binary} /f /reg:64")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let params: Vec<_> = args.encode_utf16().chain([0]).collect();
     let _com = ComApartment::enter().map_err(|err| err.to_string())?;
     let mut request = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -557,12 +567,19 @@ fn request_administrator_approval(subkey: &str, name: &str, enable: bool) -> Res
         return Err("Windows no devolvió el resultado del cambio de inicio.".into());
     }
     let mut exit_code = 1;
-    let completed = unsafe {
-        let completed = WaitForSingleObject(request.hProcess, INFINITE) == WAIT_OBJECT_0
-            && GetExitCodeProcess(request.hProcess, &mut exit_code) != 0;
-        CloseHandle(request.hProcess);
-        completed
+    let wait = unsafe { WaitForSingleObject(request.hProcess, ELEVATED_TIMEOUT_MS) };
+    let completed = if wait == WAIT_OBJECT_0 {
+        unsafe { GetExitCodeProcess(request.hProcess, &mut exit_code) != 0 }
+    } else {
+        false
     };
+    unsafe { CloseHandle(request.hProcess) };
+    if wait == WAIT_TIMEOUT {
+        return Err(
+            "Se agotó el tiempo de espera para aplicar el cambio con permisos de administrador."
+                .into(),
+        );
+    }
     if !completed || exit_code != 0 {
         return Err("Windows no pudo aplicar el cambio a la entrada compartida.".into());
     }
@@ -587,17 +604,24 @@ pub fn delete_startup_item(id: &str) -> Result<(), String> {
             value_name,
         } => {
             let root = RegKey::predef(hive_from_str(hive));
-            let key = root
-                .open_subkey_with_flags(subkey, KEY_WRITE)
-                .map_err(|e| format!("No se pudo abrir la clave del registro: {e}"))?;
-            key.delete_value(&value_name)
-                .map_err(|e| format!("No se pudo eliminar la entrada de inicio: {e}"))?;
-            if let Some(ak) = approved_subkey {
-                if let Ok(app_key) = root.open_subkey_with_flags(ak, KEY_WRITE) {
-                    let _ = app_key.delete_value(&value_name);
+            match root.open_subkey_with_flags(subkey, KEY_WRITE) {
+                Ok(key) => {
+                    key.delete_value(&value_name)
+                        .map_err(|e| format!("No se pudo eliminar la entrada de inicio: {e}"))?;
+                    if let Some(ak) = approved_subkey {
+                        if let Ok(app_key) = root.open_subkey_with_flags(ak, KEY_WRITE) {
+                            let _ = app_key.delete_value(&value_name);
+                        }
+                    }
+                    Ok(())
                 }
+                Err(e) if hive == "HKLM" && e.kind() == io::ErrorKind::PermissionDenied => {
+                    let key_arg = quote_windows_argument(&format!(r"HKLM\{subkey}"));
+                    let val_arg = quote_windows_argument(&value_name);
+                    run_elevated_reg(&format!("delete {key_arg} /v {val_arg} /f /reg:64"))
+                }
+                Err(e) => Err(format!("No se pudo abrir la clave del registro: {e}")),
             }
-            Ok(())
         }
         StartupLocation::Folder { path, .. } => trash::delete(path)
             .map_err(|e| format!("No se pudo enviar el archivo de inicio a la papelera: {e}")),

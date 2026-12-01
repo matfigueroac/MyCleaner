@@ -1,12 +1,9 @@
-use crate::engine::startup;
+use crate::engine::startup::{self, STARTUP_CHANGES};
 use crate::state::{AppState, SleptAppRecord};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use sysinfo::{ProcessesToUpdate, System};
-
-static STARTUP_CHANGES: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceApp {
@@ -203,7 +200,7 @@ pub fn sleep_app(id: &str, state: &AppState) -> Result<String, String> {
             }
         })
         .map_err(|e| format!("No se pudo guardar el estado: {e}"))?;
-    if let Err(err) = startup::toggle_startup_item(&target.id, false) {
+    if let Err(err) = startup::toggle_startup_item_unlocked(&target.id, false) {
         state
             .try_update(|s| s.slept_apps.retain(|a| a.id != target.id))
             .map_err(|e| format!("{err}. No se pudo descartar el registro pendiente: {e}"))?;
@@ -234,13 +231,13 @@ fn restore_app(id: &str, state: &AppState) -> Result<String, String> {
         .find(|s| s.id == sid)
         .ok_or("La entrada de inicio ya no está disponible.")?
         .enabled;
-    startup::toggle_startup_item(sid, true)?;
+    startup::toggle_startup_item_unlocked(sid, true)?;
 
     if let Err(err) = state.try_update(|s| {
         s.slept_apps.retain(|a| a.id != id);
     }) {
         if !was_enabled {
-            startup::toggle_startup_item(sid, false).map_err(|e| {
+            startup::toggle_startup_item_unlocked(sid, false).map_err(|e| {
                 format!("Error al guardar: {err}. Tampoco se pudo revertir el cambio: {e}")
             })?;
         }

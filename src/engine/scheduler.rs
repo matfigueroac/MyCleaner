@@ -1,6 +1,7 @@
+use crate::engine::process_util::{run_command_with_timeout, system32_exe};
 use serde::{Deserialize, Serialize};
-use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
 fn decode_windows_console(bytes: &[u8]) -> String {
     if bytes.is_empty() {
@@ -58,11 +59,12 @@ pub struct CreateScheduleRequest {
     pub clean_mode: String,  // "health-check" | "custom-clean"
 }
 
-fn parse_csv_row(line: &str) -> Vec<String> {
+fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
     let mut cols = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = text.chars().peekable();
 
     while let Some(c) = chars.next() {
         if c == '"' {
@@ -75,49 +77,59 @@ fn parse_csv_row(line: &str) -> Vec<String> {
         } else if c == ',' && !in_quotes {
             cols.push(cur.clone());
             cur.clear();
+        } else if (c == '\r' || c == '\n') && !in_quotes {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if !cols.is_empty() || !cur.is_empty() {
+                cols.push(cur.clone());
+                cur.clear();
+                records.push(std::mem::take(&mut cols));
+            }
         } else {
             cur.push(c);
         }
     }
-    cols.push(cur);
-    cols
+    if !cols.is_empty() || !cur.is_empty() {
+        cols.push(cur);
+        records.push(cols);
+    }
+    records
 }
 
-pub fn list_schedules() -> Result<Vec<ScheduledTaskInfo>, String> {
-    let output = Command::new("schtasks")
-        .creation_flags(0x08000000)
-        .args(["/query", "/fo", "CSV", "/v"])
-        .output();
-
-    let out = output.map_err(|e| format!("No se pudo consultar el programador de Windows: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "El programador de Windows devolvió {}: {}",
-            out.status,
-            decode_windows_console(&out.stderr).trim()
-        ));
-    }
-    let text = decode_windows_console(&out.stdout);
-    let mut lines = text.lines();
-    let Some(header_line) = lines.next() else {
-        return Ok(Vec::new());
+fn parse_schtasks_csv(text: &str) -> Vec<ScheduledTaskInfo> {
+    let mut records = parse_csv_records(text).into_iter();
+    let Some(headers) = records.next() else {
+        return Vec::new();
     };
-    let headers = parse_csv_row(header_line);
-    let idx = |name: &str| headers.iter().position(|h| h.eq_ignore_ascii_case(name));
+    let find_col = |aliases: &[&str]| -> Option<usize> {
+        headers
+            .iter()
+            .position(|h| aliases.iter().any(|a| h.trim().eq_ignore_ascii_case(a)))
+    };
 
-    let i_name = idx("TaskName").unwrap_or(1);
-    let i_next = idx("Next Run Time").unwrap_or(2);
-    let i_status = idx("Status").unwrap_or(3);
-    let i_run = idx("Task To Run").unwrap_or(8);
-    let i_type = idx("Schedule Type").unwrap_or(18);
+    let i_name = find_col(&["TaskName", "Nombre de tarea"]).unwrap_or(1);
+    let i_next = find_col(&[
+        "Next Run Time",
+        "Próximo tiempo de ejecución",
+        "Hora próxima ejecución",
+    ])
+    .unwrap_or(2);
+    let i_status = find_col(&["Status", "Estado"]).unwrap_or(3);
+    let i_run = find_col(&["Task To Run", "Tarea que se ejecutará"]).unwrap_or(8);
+    let i_type = find_col(&["Schedule Type", "Tipo de programación"]).unwrap_or(18);
 
     let mut tasks = Vec::new();
-    for line in lines {
-        if line.trim().is_empty() {
+    for cols in records {
+        if cols == headers {
             continue;
         }
-        let cols = parse_csv_row(line);
         let raw_name = cols.get(i_name).cloned().unwrap_or_default();
+        if raw_name.eq_ignore_ascii_case("TaskName")
+            || raw_name.eq_ignore_ascii_case("Nombre de tarea")
+        {
+            continue;
+        }
         let short_name = raw_name.trim_start_matches('\\').to_string();
         if !short_name.starts_with("MyCleaner_") {
             continue;
@@ -136,7 +148,23 @@ pub fn list_schedules() -> Result<Vec<ScheduledTaskInfo>, String> {
             task_to_run: cols.get(i_run).cloned().unwrap_or_default(),
         });
     }
-    Ok(tasks)
+    tasks
+}
+
+pub fn list_schedules() -> Result<Vec<ScheduledTaskInfo>, String> {
+    let mut cmd = Command::new(system32_exe("schtasks.exe"));
+    cmd.args(["/query", "/fo", "CSV", "/v"]);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(30))
+        .map_err(|e| format!("No se pudo consultar el programador de Windows: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "El programador de Windows devolvió {}: {}",
+            out.status,
+            decode_windows_console(&out.stderr).trim()
+        ));
+    }
+    let text = decode_windows_console(&out.stdout);
+    Ok(parse_schtasks_csv(&text))
 }
 
 fn task_name(name: &str) -> Result<String, String> {
@@ -181,10 +209,9 @@ pub fn create_schedule(req: &CreateScheduleRequest) -> Result<String, String> {
         task_cmd,
     ];
     args.extend(trigger_arguments(req)?);
-    let out = Command::new("schtasks")
-        .creation_flags(0x08000000)
-        .args(&args)
-        .output()
+    let mut cmd = Command::new(system32_exe("schtasks.exe"));
+    cmd.args(&args);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(30))
         .map_err(|e| format!("No se pudo ejecutar el programador: {e}"))?;
     if out.status.success() {
         Ok(task_name)
@@ -236,10 +263,9 @@ pub fn delete_schedule(name: &str) -> Result<(), String> {
     if task_name(name)?.as_str() != name {
         return Err("La tarea no pertenece a MyCleaner.".to_string());
     }
-    let out = Command::new("schtasks")
-        .creation_flags(0x08000000)
-        .args(["/delete", "/tn", name, "/f"])
-        .output()
+    let mut cmd = Command::new(system32_exe("schtasks.exe"));
+    cmd.args(["/delete", "/tn", name, "/f"]);
+    let out = run_command_with_timeout(&mut cmd, Duration::from_secs(30))
         .map_err(|e| format!("No se pudo ejecutar el programador: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -277,5 +303,20 @@ mod tests {
         assert!(task_name("Semanal/1").is_err());
         assert!(task_name(r"MyCleaner_a\b").is_err());
         assert!(task_name("MyCleaner_").is_err());
+    }
+
+    #[test]
+    fn parses_spanish_schtasks_csv_with_multiline_comments_and_repeated_headers() {
+        let csv = "\"HostName\",\"Nombre de tarea\",\"Próximo tiempo de ejecución\",\"Estado\",\"Tarea que se ejecutará\",\"Tipo de programación\",\"Comentario\"\r\n\
+\"PC\",\"\\OtherTask\",\"N/A\",\"Listo\",\"other.exe\",\"Diario\",\"Línea 1\r\nLínea 2\"\r\n\
+\"HostName\",\"Nombre de tarea\",\"Próximo tiempo de ejecución\",\"Estado\",\"Tarea que se ejecutará\",\"Tipo de programación\",\"Comentario\"\r\n\
+\"PC\",\"\\MyCleaner_Semanal\",\"2026-12-02 19:00\",\"Listo\",\"mycleaner.exe clean\",\"Semanal\",\"Nota con \"\"comillas\"\"\"\r\n";
+        let tasks = parse_schtasks_csv(csv);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "MyCleaner_Semanal");
+        assert_eq!(tasks[0].next_run, "2026-12-02 19:00");
+        assert_eq!(tasks[0].status, "Listo");
+        assert_eq!(tasks[0].task_to_run, "mycleaner.exe clean");
+        assert_eq!(tasks[0].schedule_type, "Semanal");
     }
 }
